@@ -4,6 +4,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -21,12 +25,7 @@
 
     <!-- Satellite transport is queried via public ConnectivityManager APIs. -->
 
-    <!-- PERMISIUNI STOCARE (PENTRU DOCUMENTE ȘI MEDIA) -->
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Attachments use the system content picker and app-private storage. -->
 
     <application
         android:name=".OmniscientApp"
@@ -51,7 +50,7 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".ui.OpticalTransferActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".ui.OpticalTransferActivity" android:exported="false" android:screenOrientation="fullSensor" />
 
         <activity
             android:name=".ui.LicenseActivity"
@@ -91,3 +90,4 @@
     </application>
 
 </manifest>
+

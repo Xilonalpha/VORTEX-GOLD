@@ -44,7 +44,8 @@ class StarlinkService @Inject constructor(@ApplicationContext context: Context) 
             val usable = candidates.firstOrNull { (_, c) ->
                 c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
-                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) &&
+                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             }?.first
             when {
                 usable != null -> Status("Android reports a validated, unrestricted satellite Internet network", usable)
@@ -56,3 +57,4 @@ class StarlinkService @Inject constructor(@ApplicationContext context: Context) 
 
     fun getSatelliteNetwork(): Network? = inspect().usable
 }
+

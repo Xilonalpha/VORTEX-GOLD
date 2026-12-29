@@ -101,6 +101,12 @@ class SovereignMeshActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onPause() {
+        voiceEngine.stopShadowVoiceLink()
+        voiceEngine.cancelRecording()
+        super.onPause()
+    }
 }
 
 @Composable
@@ -187,7 +193,6 @@ fun SovereignMeshScreen(
     val knownPeers by blockchainNotary.activePeers.collectAsState()
     
     val licenseType by globalKnowledge.licenseType.collectAsState()
-    val remainingTrialDays = globalKnowledge.getRemainingTrialDays()
     val myId = remember { shadowMesh.getMyNodeId() }
 
     var showCreateGroup by remember { mutableStateOf(false) }
@@ -198,12 +203,22 @@ fun SovereignMeshScreen(
     var newGroupSecret by remember { mutableStateOf("") }
 
     var messageText by remember { mutableStateOf("") }
+    var submittingText by remember { mutableStateOf(false) }
     var sovereignSecret by remember(activeSecret) { mutableStateOf(activeSecret) }
-    var transferProgress by remember { mutableStateOf(0f) }
+    var transferProgress by remember { mutableFloatStateOf(0f) }
     var isRecording by remember { mutableStateOf(false) }
-    var vpnEnabled by remember { mutableStateOf(false) }
     
     val shadowLinkActive by voiceEngine.isShadowLinkActive.collectAsState()
+    val localMediaAllowed = meshStatus.isDarkRelayActive && !isLiFiActive && satellitePeer == null
+    var voicePermissionRoute by remember { mutableStateOf<String?>(null) }
+    var voicePermissionKey by remember { mutableStateOf<String?>(null) }
+    var showPurgeConfirmation by remember { mutableStateOf(false) }
+
+    LaunchedEffect(localMediaAllowed, activeGroupId, sovereignSecret) {
+        voiceEngine.stopShadowVoiceLink()
+        voiceEngine.cancelRecording()
+        isRecording = false
+    }
 
     // FIXED FILTERING LOGIC: Isolation for Global, Group and Private chats
     val filteredMessages = remember(meshMessages, activeGroupId) {
@@ -233,8 +248,11 @@ fun SovereignMeshScreen(
     }
 
     val voicePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && WireGuard.validSecret(sovereignSecret)) voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
-        else Toast.makeText(context, "Microphone permission denied", Toast.LENGTH_SHORT).show()
+        val pendingKey = voicePermissionKey
+        if (granted && localMediaAllowed && pendingKey != null && pendingKey == sovereignSecret && voicePermissionRoute == activeGroupId && WireGuard.validSecret(pendingKey))
+            voiceEngine.startShadowVoiceLink(pendingKey, activeGroupId)
+        else Toast.makeText(context, "Microphone unavailable or channel changed; tap again", Toast.LENGTH_SHORT).show()
+        voicePermissionKey = null; voicePermissionRoute = null
     }
 
     LaunchedEffect(opticalOutgoing) {
@@ -242,6 +260,20 @@ fun SovereignMeshScreen(
             showOptical = false
             context.startActivity(Intent(context, OpticalTransferActivity::class.java).putExtra("send", true))
         }
+    }
+
+    if (showPurgeConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showPurgeConfirmation = false },
+            title = { Text("Delete local data?") },
+            text = { Text("This action clears local VORTEX data. It cannot be undone.") },
+            confirmButton = { TextButton(onClick = {
+                shadowMesh.deactivateShadowMesh()
+                globalKnowledge.purgeAllSovereignData()
+                showPurgeConfirmation = false
+            }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { showPurgeConfirmation = false }) { Text("Cancel") } }
+        )
     }
 
     if (showOptical) {
@@ -314,7 +346,7 @@ fun SovereignMeshScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let {
-            if (WireGuard.validSecret(sovereignSecret)) {
+            if (localMediaAllowed && WireGuard.validSecret(sovereignSecret)) {
                 shadowMesh.sendSovereignFile(it, sovereignSecret, activeGroupId) { progress: Float ->
                     transferProgress = progress
                 }
@@ -414,12 +446,15 @@ fun SovereignMeshScreen(
                             Icon(Icons.Default.Waves, null, tint = if (meshStatus.isDarkRelayActive) Color.Green else Color.Red)
                         }
 
-                        IconButton(onClick = {
+                        IconButton(enabled = localMediaAllowed, onClick = {
                             if (!shadowLinkActive) {
                                 if (WireGuard.validSecret(sovereignSecret)) {
                                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                                         voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
-                                    else voicePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                    else {
+                                        voicePermissionKey = sovereignSecret; voicePermissionRoute = activeGroupId
+                                        voicePermission.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
                                 } else {
                                     Toast.makeText(context, "XILON KEY REQUIRED", Toast.LENGTH_SHORT).show()
                                 }
@@ -427,7 +462,7 @@ fun SovereignMeshScreen(
                                 voiceEngine.stopShadowVoiceLink()
                             }
                         }) {
-                            Icon(Icons.Default.RecordVoiceOver, null, tint = if (shadowLinkActive) Color.Magenta else Color.Gray)
+                            Icon(Icons.Default.RecordVoiceOver, "Local live voice", tint = if (shadowLinkActive) Color.Magenta else Color.Gray)
                         }
 
                         IconButton(onClick = { showOptical = true }) {
@@ -446,8 +481,8 @@ fun SovereignMeshScreen(
                             Icon(Icons.Default.Security, "VPN disabled", tint = Color.Gray)
                         }
 
-                        IconButton(onClick = { globalKnowledge.purgeAllSovereignData() }) {
-                            Icon(Icons.Default.DeleteForever, null, tint = Color.Red)
+                        IconButton(onClick = { showPurgeConfirmation = true }) {
+                            Icon(Icons.Default.DeleteForever, "Delete local data", tint = Color.Red)
                         }
                     },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
@@ -525,7 +560,7 @@ fun SovereignMeshScreen(
                     Spacer(Modifier.height(12.dp))
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { fileLauncher.launch("*/*") }) { Icon(Icons.Default.AttachFile, null, tint = Color.Cyan) }
+                        IconButton(enabled = localMediaAllowed && WireGuard.validSecret(sovereignSecret), onClick = { fileLauncher.launch("*/*") }) { Icon(Icons.Default.AttachFile, "Local mesh attachments", tint = if (localMediaAllowed) Color.Cyan else Color.Gray) }
                         
                         SovereignTerminalInput(
                             value = messageText,
@@ -540,21 +575,23 @@ fun SovereignMeshScreen(
                         if (messageText.isBlank()) {
                             IconButton(
                                 onClick = { },
+                                enabled = localMediaAllowed && WireGuard.validSecret(sovereignSecret),
                                 modifier = Modifier.pointerInteropFilter {
+                                    if (!localMediaAllowed || !WireGuard.validSecret(sovereignSecret)) return@pointerInteropFilter false
                                     when (it.action) {
                                         MotionEvent.ACTION_DOWN -> {
                                             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                                isRecording = true
-                                                voiceEngine.startRecording()
+                                                isRecording = voiceEngine.startRecording()
                                             } else { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
                                         }
-                                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                        MotionEvent.ACTION_CANCEL -> { isRecording = false; voiceEngine.cancelRecording() }
+                                        MotionEvent.ACTION_UP -> {
                                             if (isRecording) {
                                                 isRecording = false
                                                 val file = voiceEngine.stopRecording()
                                                 if (file != null && WireGuard.validSecret(sovereignSecret)) {
                                                     shadowMesh.sendSovereignVoice(file, sovereignSecret, activeGroupId)
-                                                }
+                                                } else file?.delete()
                                             }
                                         }
                                     }
@@ -567,11 +604,18 @@ fun SovereignMeshScreen(
                             IconButton(
                                 onClick = {
                                     if (messageText.isNotBlank() && WireGuard.validSecret(sovereignSecret)) {
-                                        shadowMesh.sendSovereignMessage(messageText, sovereignSecret, isLiFiActive, false, activeGroupId)
-                                        messageText = ""
+                                        val draft = messageText
+                                        submittingText = true
+                                        shadowMesh.sendSovereignMessage(draft, sovereignSecret, isLiFiActive, false, activeGroupId) { submitted ->
+                                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                                submittingText = false
+                                                if (submitted && messageText == draft) messageText = ""
+                                                if (!submitted) Toast.makeText(context, "Message not submitted; draft retained", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
                                     }
                                 },
-                                enabled = WireGuard.validSecret(sovereignSecret) && meshStatus.isDarkRelayActive &&
+                                enabled = !submittingText && WireGuard.validSecret(sovereignSecret) && meshStatus.isDarkRelayActive &&
                                     (!isLiFiActive || opticalOutgoing == null) && (satellitePeer == null || isStarlinkActive)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (WireGuard.validSecret(sovereignSecret)) Color.Cyan else Color.Gray)
@@ -731,4 +775,5 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
 

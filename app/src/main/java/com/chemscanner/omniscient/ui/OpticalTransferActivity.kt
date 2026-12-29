@@ -43,6 +43,10 @@ class OpticalTransferActivity : ComponentActivity() {
     private var automatic = true
     private var resumed = false
     private var received = false
+    private var scanReceipt = false
+    private var receipt: String? = null
+    private var receiverGeneration = 0
+    private var receiptButton: Button? = null
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted && resumed && !received) scanner?.resume()
         else if (!granted) status.text = "Camera permission denied"
@@ -51,6 +55,11 @@ class OpticalTransferActivity : ComponentActivity() {
         override fun run() {
             if (!resumed) return
             val transfer = send ?: return
+            if (transfer.confirmed) {
+                status.text = "Shared-key receipt verified"
+                image?.setImageDrawable(null)
+                return
+            }
             if (!optical.isLinkActive.value || optical.outgoing.value !== transfer || SystemClock.elapsedRealtime() >= transfer.deadlineElapsed) {
                 status.text = "Transfer expired or cancelled"
                 image?.setImageDrawable(null)
@@ -77,10 +86,18 @@ class OpticalTransferActivity : ComponentActivity() {
         }
         status = TextView(this).apply { setTextColor(Color.WHITE); textSize = 17f; gravity = Gravity.CENTER }
         root.addView(status)
-        fun button(label: String, action: () -> Unit) {
-            root.addView(Button(this).apply { text = label; setOnClickListener { action() } })
-        }
-        if (intent.getBooleanExtra("send", false)) {
+        fun button(label: String, action: () -> Unit): Button =
+            Button(this).apply { text = label; setOnClickListener { action() }; root.addView(this) }
+
+        scanReceipt = intent.getBooleanExtra("scanReceipt", false)
+        val displayReceipt = intent.getStringExtra("displayReceipt")
+        if (displayReceipt != null) {
+            status.text = "Show this receipt to the sender's camera"
+            image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.WHITE) }
+            root.addView(image, LinearLayout.LayoutParams(-1, 0, 1f))
+            image?.setImageBitmap(BarcodeEncoder().encodeBitmap(displayReceipt, BarcodeFormat.QR_CODE, 600, 600))
+            button("Close receipt") { finish() }
+        } else if (intent.getBooleanExtra("send", false)) {
             send = optical.outgoing.value
             if (send == null) { finish(); return }
             image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.WHITE) }
@@ -88,16 +105,34 @@ class OpticalTransferActivity : ComponentActivity() {
             button("Pause / resume auto pages") { automatic = !automatic; showPage() }
             button("Previous page") { automatic = false; page = (page + send!!.frames.size - 1) % send!!.frames.size; showPage() }
             button("Next page") { automatic = false; page = (page + 1) % send!!.frames.size; showPage() }
+            button("Scan receipt from receiver") {
+                if (optical.outgoing.value === send && send?.confirmed == false)
+                    startActivity(android.content.Intent(this, OpticalTransferActivity::class.java).putExtra("scanReceipt", true))
+            }
             button("Close / cancel transmission") { optical.clearOutgoing(); finish() }
             showPage()
         } else {
-            status.text = "Scan VORTEX optical pages (0 received)"
+            if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                status.text = "No camera available on this device"
+                button("Close") { finish() }
+                setContentView(root)
+                return
+            }
+            status.text = if (scanReceipt) "Scan shared-key receipt" else "Scan VORTEX optical pages (0 received)"
             scanner = DecoratedBarcodeView(this).apply {
                 barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
                 setStatusText("Point camera toward the other phone")
                 decodeContinuous(object : BarcodeCallback {
                     override fun barcodeResult(result: BarcodeResult) {
                         if (received || !resumed || !optical.isLinkActive.value) return
+                        if (scanReceipt) {
+                            if (optical.confirmReceipt(result.text)) {
+                                received = true
+                                status.text = "Receipt verified for the encrypted envelope"
+                                scanner?.pause()
+                            } else status.text = "Receipt invalid, expired or for another message"
+                            return
+                        }
                         try {
                             val envelope = receiver.accept(result.text, SystemClock.elapsedRealtime())
                             status.text = "Pages: ${receiver.received()}/${receiver.total()} · ${receiver.id()?.take(12)}"
@@ -106,10 +141,13 @@ class OpticalTransferActivity : ComponentActivity() {
                                 status.text = "All pages reconstructed. Verifying PQ signature and shared key..."
                                 scanner?.pause()
                                 val transferId = receiver.id()
-                                optical.receiveEnvelope(envelope) { accepted ->
+                                val generation = receiverGeneration
+                                optical.receiveEnvelope(envelope) { verifiedReceipt ->
                                     runOnUiThread {
-                                        if (!isDestroyed && received && receiver.id() == transferId) {
-                                            status.text = if (accepted) "Message authenticated and accepted into chat · ${transferId?.take(12)}"
+                                        if (!isDestroyed && received && receiver.id() == transferId && receiverGeneration == generation) {
+                                            receipt = verifiedReceipt
+                                            receiptButton?.isEnabled = verifiedReceipt != null
+                                            status.text = if (verifiedReceipt != null) "Message authenticated and accepted into chat · ${transferId?.take(12)}"
                                                 else "Message rejected (key, expiry, replay, invalid signature or busy mesh). Check key and retry with a new message."
                                         }
                                     }
@@ -123,8 +161,11 @@ class OpticalTransferActivity : ComponentActivity() {
                 })
             }
             root.addView(scanner, LinearLayout.LayoutParams(-1, 0, 1f))
+            if (!scanReceipt) receiptButton = button("Show receipt to sender") {
+                receipt?.let { startActivity(android.content.Intent(this, OpticalTransferActivity::class.java).putExtra("displayReceipt", it)) }
+            }.apply { isEnabled = false }
             button("Reset receiver") {
-                receiver.reset(); received = false; status.text = "Ready to scan"
+                receiverGeneration++; receiver.reset(); received = false; receipt = null; receiptButton?.isEnabled = false; status.text = "Ready to scan"
                 if (resumed && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scanner?.resume()
             }
             button("Close scanner") { finish() }
@@ -136,6 +177,7 @@ class OpticalTransferActivity : ComponentActivity() {
 
     private fun showPage() {
         val transfer = send ?: return
+        if (transfer.confirmed) { image?.setImageDrawable(null); status.text = "Shared-key receipt verified"; return }
         if (!optical.isLinkActive.value || optical.outgoing.value !== transfer || SystemClock.elapsedRealtime() >= transfer.deadlineElapsed) {
             image?.setImageDrawable(null); status.text = "Transfer expired or cancelled"; return
         }
@@ -149,7 +191,7 @@ class OpticalTransferActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume(); resumed = true
         if (scanner != null && !received && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scanner?.resume()
-        if (send != null) handler.postDelayed(tick, 1300)
+        if (send != null) { showPage(); handler.postDelayed(tick, 1300) }
     }
     override fun onPause() {
         resumed = false; handler.removeCallbacks(tick); scanner?.pause(); super.onPause()
@@ -160,3 +202,4 @@ class OpticalTransferActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
+

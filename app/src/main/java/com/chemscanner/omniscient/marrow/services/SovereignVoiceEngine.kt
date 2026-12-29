@@ -40,6 +40,8 @@ class SovereignVoiceEngine @Inject constructor(
     private val bufferSize = AudioRecord.getMinBufferSize(sampleRate, channelIn, encoding)
 
     private var audioRecord: AudioRecord? = null
+    private var voiceJob: Job? = null
+    @Volatile private var voiceGeneration = 0L
     private val _isShadowLinkActive = MutableStateFlow(false)
     val isShadowLinkActive: StateFlow<Boolean> = _isShadowLinkActive
 
@@ -52,52 +54,46 @@ class SovereignVoiceEngine @Inject constructor(
     private var audioFile: File? = null
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    fun startShadowVoiceLink(secret: String, groupId: String? = null) {
-        if (_isShadowLinkActive.value) return
-        
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            globalKnowledge.logEvent("VOICE_ROOM", "Permission Denied: RECORD_AUDIO", 1)
+    @Synchronized fun startShadowVoiceLink(secret: String, groupId: String? = null) {
+        if (voiceJob?.isActive == true || audioRecord != null || mediaRecorder != null || !shadowMesh.get().localMediaAllowed()) return
+        if (bufferSize <= 0 || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            globalKnowledge.logEvent("VOICE_ROOM", "Microphone unavailable or permission denied", 1)
             return
         }
-
-        selectedVoiceRoute = groupId ?: "GLOBAL"
-        _isShadowLinkActive.value = true
-
-        scope.launch {
+        val generation = ++voiceGeneration
+        voiceJob = scope.launch {
+            var recorder: AudioRecord? = null
             try {
-                audioRecord = AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    channelIn,
-                    encoding,
-                    bufferSize
-                )
-
-                if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-                    globalKnowledge.logEvent("VOICE_ROOM", "Mic Initialization Failed", 1)
-                    stopShadowVoiceLink()
-                    return@launch
+                val local = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelIn, encoding, bufferSize)
+                recorder = local
+                synchronized(this@SovereignVoiceEngine) {
+                    if (generation != voiceGeneration || !shadowMesh.get().localMediaAllowed()) return@launch
+                    check(local.state == AudioRecord.STATE_INITIALIZED)
+                    local.startRecording()
+                    check(local.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                    audioRecord = local
+                    selectedVoiceRoute = groupId ?: "GLOBAL"
+                    _isShadowLinkActive.value = true
                 }
-
-                audioRecord?.startRecording()
-                globalKnowledge.logEvent("VOICE_ROOM", "Connected to Sovereign Voice Channel", 5)
-
-                val buffer = ByteArray(bufferSize)
-                while (_isShadowLinkActive.value && isActive) {
-                    val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
-                    if (read < 0) { stopShadowVoiceLink(); break }
-                    if (read > 0) {
-                        val pcmChunk = buffer.copyOfRange(0, read)
-                        shadowMesh.get().sendVoiceStreamChunk(pcmChunk, secret, groupId)
-                    }
+                globalKnowledge.logEvent("VOICE_ROOM", "Microphone recording active (local mesh)", 3)
+                val buffer = ByteArray(minOf(bufferSize, 16384))
+                while (isActive && generation == voiceGeneration && shadowMesh.get().localMediaAllowed()) {
+                    val read = local.read(buffer, 0, buffer.size)
+                    if (read < 0) break
+                    if (read > 0 && generation == voiceGeneration) shadowMesh.get().sendVoiceStreamChunk(buffer.copyOfRange(0, read), secret, groupId)
                 }
-            } catch (e: SecurityException) {
-                Timber.e(e, "Security Exception in Voice Room")
-                globalKnowledge.logEvent("VOICE_ROOM", "Security Exception: ${e.message}", 1)
-                stopShadowVoiceLink()
             } catch (e: Exception) {
-                Timber.e(e, "Voice Room Failure")
-                stopShadowVoiceLink()
+                Timber.w(e, "Voice recording stopped")
+            } finally {
+                synchronized(this@SovereignVoiceEngine) {
+                    if (audioRecord === recorder) audioRecord = null
+                    if (generation == voiceGeneration) {
+                        _isShadowLinkActive.value = false; selectedVoiceRoute = null
+                        releasePlayback()
+                    }
+                    runCatching { recorder?.stop() }
+                    runCatching { recorder?.release() }
+                }
             }
         }
     }
@@ -131,68 +127,69 @@ class SovereignVoiceEngine @Inject constructor(
         }
     }
 
-    fun stopShadowVoiceLink() {
+    @Synchronized fun stopShadowVoiceLink() {
+        voiceGeneration++
         _isShadowLinkActive.value = false
         selectedVoiceRoute = null
-        try {
-            audioRecord?.stop()
-        } catch (e: Exception) {
-            Timber.d("AudioRecord stop failed: ${e.message}")
-        }
-        audioRecord?.release()
-        audioRecord = null
-        
-        synchronized(activeAudioTracks) { activeAudioTracks.values.forEach { 
-            try {
-                it.stop()
-            } catch (e: Exception) {
-                Timber.d("AudioTrack stop failed: ${e.message}")
+        voiceJob?.cancel()
+        runCatching { audioRecord?.stop() } // unblocks read; owning coroutine releases recorder
+        releasePlayback()
+    }
+
+    private fun releasePlayback() {
+        synchronized(activeAudioTracks) {
+            activeAudioTracks.values.forEach { track ->
+                runCatching { track.stop() }
+                runCatching { track.release() }
             }
-            it.release() 
+            activeAudioTracks.clear()
         }
-        activeAudioTracks.clear() }
-        globalKnowledge.logEvent("VOICE_ROOM", "Disconnected from Voice Room", 3)
     }
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    fun startRecording() {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            globalKnowledge.logEvent("RECORDER", "Permission Denied: RECORD_AUDIO", 1)
-            return
-        }
-
-        try {
-            audioFile = File(context.cacheDir, "sovereign_voice_temp.m4a")
-            mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(context)
-            } else {
+    @Synchronized fun startRecording(): Boolean {
+        if (voiceJob?.isActive == true || audioRecord != null || mediaRecorder != null || !shadowMesh.get().localMediaAllowed() ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return false
+        var local: MediaRecorder? = null
+        var file: File? = null
+        return try {
+            val target = File.createTempFile("vortex_voice_", ".m4a", context.cacheDir)
+            file = target
+            local = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
-            }.apply {
+            }
+            local.apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setOutputFile(audioFile?.absolutePath)
+                setOutputFile(target.absolutePath)
+                setMaxDuration(120000)
                 prepare()
                 start()
             }
-        } catch (e: SecurityException) {
-            Timber.e(e, "Security Exception during recording")
-        } catch (e: Exception) { 
-            Timber.e(e) 
+            audioFile = file; mediaRecorder = local
+            true
+        } catch (e: Exception) {
+            runCatching { local?.release() }; file?.delete()
+            Timber.w(e, "Recording start failed")
+            false
         }
     }
 
-    fun stopRecording(): File? {
+    @Synchronized fun stopRecording(): File? {
+        val recorder = mediaRecorder ?: return null
+        val file = audioFile
+        mediaRecorder = null; audioFile = null
         return try {
-            mediaRecorder?.apply { stop(); release() }
-            mediaRecorder = null
-            audioFile
-        } catch (e: Exception) { 
-            Timber.e(e, "Stop recording failed")
-            null 
-        }
+            recorder.stop()
+            file?.takeIf { it.length() > 0 } ?: run { file?.delete(); null }
+        } catch (e: Exception) {
+            file?.delete(); Timber.w(e, "Recording stop failed"); null
+        } finally { runCatching { recorder.release() } }
     }
+
+    fun cancelRecording() { stopRecording()?.delete() }
 
     fun playLastVoice() {
         // FIX: Sincronizat extensia la .m4a pentru a se potrivi cu fișierul real salvat de ShadowMeshService
@@ -211,3 +208,4 @@ class SovereignVoiceEngine @Inject constructor(
         }
     }
 }
+

@@ -165,6 +165,7 @@ class ShadowMeshService @Inject constructor(
         identityHeartbeatJob?.cancel()
         p2pEngine.get().stopEngine()
         voiceEngine.get().stopShadowVoiceLink()
+        voiceEngine.get().cancelRecording()
         lifiService.get().toggleOpticalLink(false)
         starlinkMesh.get().disable()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
@@ -189,19 +190,20 @@ class ShadowMeshService @Inject constructor(
         }
     }
 
-    fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null) {
-        if (!isGhostModeActive || !WireGuard.validSecret(secret) || text.isBlank() || text.length > 16000 || !textSlots.tryAcquire()) return
+    fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null, onSubmitted: ((Boolean) -> Unit)? = null) {
+        if (!isGhostModeActive || !WireGuard.validSecret(secret) || text.isBlank() || text.length > 16000 || !textSlots.tryAcquire()) { onSubmitted?.invoke(false); return }
         val epoch = sessionEpoch.get()
         val selectedSatellitePeer = starlinkMesh.get().peer.value
         scope.launch {
+            var submitted = false
             try {
                 if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
                 val targetId = groupId ?: "GLOBAL"
                 val encrypted = encrypt("G_MSG|$targetId|$text", secret)
                 if (encrypted == "ERROR_ENCRYPTING") { globalKnowledge.logEvent("SYSTEM", "Encryption rejected", 3); return@launch }
                 if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                val submitted = when {
-                    useLiFi -> lifiService.get().transmitData(encrypted)
+                submitted = when {
+                    useLiFi -> lifiService.get().transmitData(encrypted, secret)
                     selectedSatellitePeer != null -> starlinkMesh.get().sendViaSatellite(encrypted, selectedSatellitePeer)
                     else -> {
                         val writes = p2pEngine.get().broadcastMessageAwait(encrypted)
@@ -211,12 +213,17 @@ class ShadowMeshService @Inject constructor(
                 }
                 if (submitted) globalKnowledge.logEvent("MESH_SEND", text, 2, targetId, myNodeId)
                 else globalKnowledge.logEvent("SYSTEM", "Message not submitted; selected transport unavailable or busy", 2)
-            } finally { textSlots.release() }
+            } catch (e: Exception) {
+                Timber.w(e, "Message submission failed")
+            } finally { textSlots.release(); onSubmitted?.invoke(submitted) }
         }
     }
 
+    fun localMediaAllowed(): Boolean = isGhostModeActive &&
+        !lifiService.get().isLinkActive.value && starlinkMesh.get().peer.value == null
+
     fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
-        if (!isGhostModeActive || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) return
+        if (!localMediaAllowed() || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) return
         val epoch = sessionEpoch.get()
         scope.launch {
             try {
@@ -226,7 +233,7 @@ class ShadowMeshService @Inject constructor(
                 require(bytes.isNotEmpty())
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
-                    if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
+                    if (!localMediaAllowed() || sessionEpoch.get() != epoch) return@launch
                     val start = i * CHUNK_SIZE
                     val chunkData = bytes.sliceArray(start until minOf(start + CHUNK_SIZE, bytes.size))
                     val payload = "$fileId|$fileName|$i|$totalChunks|CHK|${Base64.encodeToString(chunkData, Base64.NO_WRAP)}"
@@ -242,7 +249,7 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendSovereignVoice(file: File, secret: String, groupId: String?) {
-        if (!isGhostModeActive || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) return
+        if (!localMediaAllowed() || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) { discardVoiceTemp(file); return }
         val epoch = sessionEpoch.get()
         scope.launch {
             try {
@@ -251,7 +258,7 @@ class ShadowMeshService @Inject constructor(
                 require(bytes.isNotEmpty())
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
-                    if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
+                    if (!localMediaAllowed() || sessionEpoch.get() != epoch) return@launch
                     val start = i * CHUNK_SIZE
                     val chunkData = bytes.sliceArray(start until minOf(start + CHUNK_SIZE, bytes.size))
                     val payload = "$voiceId|voice.m4a|$i|$totalChunks|V_CHK|${Base64.encodeToString(chunkData, Base64.NO_WRAP)}"
@@ -261,16 +268,20 @@ class ShadowMeshService @Inject constructor(
                         return@launch
                     }
                 }
-            } catch (e: Exception) { Timber.e(e) } finally { transferSlots.release() }
+            } catch (e: Exception) { Timber.e(e) } finally { transferSlots.release(); discardVoiceTemp(file) }
         }
     }
 
+    private fun discardVoiceTemp(file: File) {
+        if (file.parentFile == context.cacheDir && file.name.startsWith("vortex_voice_")) file.delete()
+    }
+
     fun sendVoiceStreamChunk(pcmChunk: ByteArray, secret: String, groupId: String?) {
-        if (!isGhostModeActive || pcmChunk.size !in 2..16384 || !liveVoiceSlots.tryAcquire()) return
+        if (!localMediaAllowed() || pcmChunk.size !in 2..16384 || !liveVoiceSlots.tryAcquire()) return
         val epoch = sessionEpoch.get()
         scope.launch {
             try {
-                if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
+                if (!localMediaAllowed() || sessionEpoch.get() != epoch) return@launch
                 val payload = "VOICE_CHUNK|${groupId ?: "GLOBAL"}|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
                 val encrypted = encrypt(payload, secret)
                 if (encrypted != "ERROR_ENCRYPTING") {
@@ -282,11 +293,12 @@ class ShadowMeshService @Inject constructor(
 
     fun playLastVoice() = voiceEngine.get().playLastVoice()
 
-    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null) {
-        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); return }
+    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null) {
+        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); return }
         val epoch = sessionEpoch.get()
         scope.launch {
             var accepted = false
+            var opticalReceipt: String? = null
             try {
                 val json = JSONObject(payload)
                 require(json.getString("type") == "vortex-ce-v2")
@@ -320,6 +332,12 @@ class ShadowMeshService @Inject constructor(
                                 if (authorizedRoute(parts[1], secret)) {
                                     globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], id)
                                     accepted = true
+                                    if (source == MessageSource.OPTICAL && onOpticalReceipt != null) {
+                                        WireGuard.secret(secret)?.let { root ->
+                                            try { opticalReceipt = com.chemscanner.omniscient.optical.OpticalReceipt.create(root, payload) }
+                                            finally { root.fill(0) }
+                                        }
+                                    }
                                     sendIncomingNotification(id, parts[2])
                                 }
                             }
@@ -332,7 +350,7 @@ class ShadowMeshService @Inject constructor(
                     break
                 }
             } catch (_: Exception) { Timber.w("VORTEX: rejected packet") }
-            finally { inboundSlots.release(); onResult?.invoke(accepted) }
+            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt) }
         }
     }
 
@@ -414,4 +432,5 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 

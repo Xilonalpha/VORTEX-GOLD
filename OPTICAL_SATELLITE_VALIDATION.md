@@ -14,3 +14,14 @@ Removed inactive multicast/MQTT orbital path and false telemetry. Native detecti
 Local Java compiler test: 208 optical framing assertions passed (synthetic envelope, Unicode, max frame, shuffled/duplicate pages, invalid CRC, mixed transfer, expiry, altered content with recomputed CRC, malformed bounds). CI executes these alongside existing JVM tests and Android build/lint. Android camera/satellite end-to-end remains unvalidated until a real device test.
 
 Dependency: ZXing Android Embedded 4.3.0 (Apache-2.0; upstream https://github.com/journeyapps/zxing-android-embedded). The original PQ envelope/engine remain unchanged. Voice toolbar requests microphone permission and passes current group route. Screenshot protection remains enabled.
+
+
+
+## CE 1.0.4 follow-up
+CI run 52434034063: APK assembled, v2 signature verified, actual PQ/ZXing integration test passed (1/1). Lint failed on two errors (unprotected Tor receiver, missing optional camera feature declarations). No physical device testing.
+- Tor placeholder broadcast removed; this CE build does not provide verified Tor routing. No anonymous-routing claim.
+- Optional camera/microphone hardware declared; broad media permissions removed because attachments use system picker and app-private files.
+- Optical return receipt: MAC-SHA256 with shared chat key, bound to SHA-256 of exact ciphertext. Receiver displays only after PQ/route acceptance; sender scans before expiry. This is shared-key confirmation, NOT an independent receiver identity signature; any key-holder with the envelope can create it. No hardware camera test.
+- Local attachments/live voice cannot be selected in optical or satellite text modes; the service checks the selected route again during transfers. Existing local P2P discovery and identity traffic remain active when the mesh is active. No claim of radio silence.
+- Voice icon reflects actual AudioRecord recording state, release owned by recording coroutine, temporary clip cancellation/deletion, stop on leaving screen/channel. Failed text submission retains draft. Delete requires confirmation. Satellite route cancellation invalidates stale status updates; VPN paths excluded from native-satellite selection.
+- Local optical framing/receipt tests: 208 + 13 passed; full CI of 1.0.4 pending.

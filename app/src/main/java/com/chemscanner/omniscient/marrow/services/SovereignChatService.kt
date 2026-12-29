@@ -49,7 +49,8 @@ class SovereignChatService : Service() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SOVEREIGN:MESH_WAKE_LOCK").apply {
-                acquire()
+                setReferenceCounted(false)
+                acquire(15 * 60 * 1000L)
             }
             Timber.i("SECURITY: CPU WakeLock Acquired.")
         } catch (e: Exception) { Timber.e(e) }
@@ -88,7 +89,9 @@ class SovereignChatService : Service() {
         heartbeatJob = serviceScope.launch {
             while (isActive) {
                 if (!globalKnowledge.checkInitialLicenseState()) { shadowMesh.deactivateShadowMesh(); stopSelf(); break }
-                delay(600000) // 10 min
+                if (p2pEngine.engineRunning()) wakeLock?.acquire(15 * 60 * 1000L)
+                else wakeLock?.let { if (it.isHeld) it.release() }
+                delay(600000) // 10 min; bounded OS wake-lock lease
             }
         }
     }
@@ -120,3 +123,4 @@ class SovereignChatService : Service() {
         super.onDestroy()
     }
 }
+

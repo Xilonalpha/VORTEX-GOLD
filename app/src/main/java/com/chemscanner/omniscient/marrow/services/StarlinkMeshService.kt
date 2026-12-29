@@ -27,6 +27,7 @@ class StarlinkMeshService @Inject constructor(
     val lastResult = _lastResult.asStateFlow()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var socket: Socket? = null
+    private var generation = 0L
 
     @Synchronized fun configurePeer(address: String): Boolean {
         if (Build.VERSION.SDK_INT < 35 || !InetAddresses.isNumericAddress(address.trim())) return false
@@ -37,7 +38,9 @@ class StarlinkMeshService @Inject constructor(
     }
 
     @Synchronized fun disable() {
+        generation++
         _peer.value = null
+        _lastResult.value = "Satellite route disabled"
         runCatching { socket?.close() }
         socket = null
     }
@@ -51,7 +54,7 @@ class StarlinkMeshService @Inject constructor(
             _lastResult.value = "No usable satellite network; nothing sent"
             return@withContext false
         }
-        val link: Pair<Socket, String> = synchronized(this@StarlinkMeshService) {
+        val link: Triple<Socket, String, Long> = synchronized(this@StarlinkMeshService) {
             val address = _peer.value?.takeIf { it == expectedPeer } ?: return@withContext false
             if (socket != null) {
                 _lastResult.value = "Satellite transfer busy"
@@ -62,9 +65,9 @@ class StarlinkMeshService @Inject constructor(
                 return@withContext false
             }
             socket = s
-            s to address
+            Triple(s, address, generation)
         }
-        val (s, address) = link
+        val (s, address, epoch) = link
         val timer = scope.launch { delay(15000); runCatching { s.close() } }
         try {
             s.use {
@@ -75,12 +78,19 @@ class StarlinkMeshService @Inject constructor(
                 output.write(bytes)
                 output.flush()
             }
-            _lastResult.value = "Satellite-bound TCP write completed; no delivery acknowledgement"
-            globalKnowledge.logEvent("SATELLITE", _lastResult.value, 3)
+            synchronized(this@StarlinkMeshService) {
+                if (generation != epoch) return@withContext false
+                _lastResult.value = "Satellite-bound TCP write completed; no delivery acknowledgement"
+                globalKnowledge.logEvent("SATELLITE", _lastResult.value, 3)
+            }
             true
         } catch (_: Exception) {
-            _lastResult.value = "Satellite TCP write failed or cancelled"
-            globalKnowledge.logEvent("SATELLITE", _lastResult.value, 2)
+            synchronized(this@StarlinkMeshService) {
+                if (generation == epoch) {
+                    _lastResult.value = "Satellite TCP write failed or cancelled"
+                    globalKnowledge.logEvent("SATELLITE", _lastResult.value, 2)
+                }
+            }
             false
         } finally {
             timer.cancel()
@@ -88,3 +98,4 @@ class StarlinkMeshService @Inject constructor(
         }
     }
 }
+
