@@ -19,8 +19,7 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- PERMISIUNI SATELIT (ANDROID 15+) -->
-    <uses-permission android:name="android.permission.SUBSCRIBE_TO_SATELLITE_STATUS" tools:ignore="ProtectedPermissions" />
+    <!-- Satellite transport is queried via public ConnectivityManager APIs. -->
 
     <!-- PERMISIUNI STOCARE (PENTRU DOCUMENTE ȘI MEDIA) -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -51,6 +50,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity android:name=".ui.OpticalTransferActivity" android:exported="false" android:screenOrientation="portrait" />
 
         <activity
             android:name=".ui.LicenseActivity"

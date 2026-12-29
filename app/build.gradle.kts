@@ -13,8 +13,8 @@ android {
         applicationId = "com.sovergeinchat.vortexce"
         minSdk = 26
         targetSdk = 35
-        versionCode = 102
-        versionName = "1.0.2-VORTEX-GOLD-CE-ALPHA"
+        versionCode = 103
+        versionName = "1.0.3-VORTEX-GOLD-CE-ALPHA"
         val issuer = providers.gradleProperty("vortexLicensePublicKey").orElse("").get()
         require(issuer.matches(Regex("[A-Za-z0-9+/=]*"))) { "Invalid issuer public key encoding" }
         buildConfigField("String", "LICENSE_ISSUER_PUBLIC_KEY", "\"$issuer\"")
@@ -31,6 +31,7 @@ android {
 }
 kapt { correctErrorTypes = true }
 dependencies {
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.10.0")
@@ -54,3 +55,4 @@ dependencies {
     implementation("com.google.firebase:firebase-database:21.0.0")
     testImplementation("junit:junit:4.13.2")
 }
+

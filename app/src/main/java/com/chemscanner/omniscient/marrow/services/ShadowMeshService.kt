@@ -88,7 +88,7 @@ class ShadowMeshService @Inject constructor(
         private const val CHUNK_SIZE = 1024
     }
 
-    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT }
+    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL }
 
     init {
         try { loadIdentity() } catch (_: Exception) {
@@ -97,10 +97,8 @@ class ShadowMeshService @Inject constructor(
         }
         createNotificationChannel()
 
-        monitorSatelliteConstellation()
 
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "VORTEX-CE-EXPERIMENTAL", false))
-        starlinkMesh.get().setShadowMeshReference(this)
     }
 
     private fun createNotificationChannel() {
@@ -167,6 +165,8 @@ class ShadowMeshService @Inject constructor(
         identityHeartbeatJob?.cancel()
         p2pEngine.get().stopEngine()
         voiceEngine.get().stopShadowVoiceLink()
+        lifiService.get().toggleOpticalLink(false)
+        starlinkMesh.get().disable()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
         peerPublicKeys.clear()
         replay.clear()
@@ -192,6 +192,7 @@ class ShadowMeshService @Inject constructor(
     fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null) {
         if (!isGhostModeActive || !WireGuard.validSecret(secret) || text.isBlank() || text.length > 16000 || !textSlots.tryAcquire()) return
         val epoch = sessionEpoch.get()
+        val selectedSatellitePeer = starlinkMesh.get().peer.value
         scope.launch {
             try {
                 if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
@@ -199,10 +200,17 @@ class ShadowMeshService @Inject constructor(
                 val encrypted = encrypt("G_MSG|$targetId|$text", secret)
                 if (encrypted == "ERROR_ENCRYPTING") { globalKnowledge.logEvent("SYSTEM", "Encryption rejected", 3); return@launch }
                 if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                val writes = p2pEngine.get().broadcastMessageAwait(encrypted)
-                if (useLiFi) lifiService.get().transmitData(encrypted)
-                globalKnowledge.logEvent("MESH_SEND", text, 2, targetId, myNodeId)
-                globalKnowledge.logEvent("SYSTEM", "Local socket writes: $writes (not delivery confirmation)", 3)
+                val submitted = when {
+                    useLiFi -> lifiService.get().transmitData(encrypted)
+                    selectedSatellitePeer != null -> starlinkMesh.get().sendViaSatellite(encrypted, selectedSatellitePeer)
+                    else -> {
+                        val writes = p2pEngine.get().broadcastMessageAwait(encrypted)
+                        globalKnowledge.logEvent("SYSTEM", "Local socket writes: $writes (not delivery confirmation)", 3)
+                        writes > 0
+                    }
+                }
+                if (submitted) globalKnowledge.logEvent("MESH_SEND", text, 2, targetId, myNodeId)
+                else globalKnowledge.logEvent("SYSTEM", "Message not submitted; selected transport unavailable or busy", 2)
             } finally { textSlots.release() }
         }
     }
@@ -274,10 +282,11 @@ class ShadowMeshService @Inject constructor(
 
     fun playLastVoice() = voiceEngine.get().playLastVoice()
 
-    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null) {
-        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) return
+    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null) {
+        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); return }
         val epoch = sessionEpoch.get()
         scope.launch {
+            var accepted = false
             try {
                 val json = JSONObject(payload)
                 require(json.getString("type") == "vortex-ce-v2")
@@ -310,6 +319,7 @@ class ShadowMeshService @Inject constructor(
                             if (parts.size == 3) {
                                 if (authorizedRoute(parts[1], secret)) {
                                     globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], id)
+                                    accepted = true
                                     sendIncomingNotification(id, parts[2])
                                 }
                             }
@@ -322,7 +332,7 @@ class ShadowMeshService @Inject constructor(
                     break
                 }
             } catch (_: Exception) { Timber.w("VORTEX: rejected packet") }
-            finally { inboundSlots.release() }
+            finally { inboundSlots.release(); onResult?.invoke(accepted) }
         }
     }
 
@@ -403,5 +413,5 @@ class ShadowMeshService @Inject constructor(
 
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private fun monitorSatelliteConstellation() = scope.launch { while (isActive) { delay(45000) } }
 }
+

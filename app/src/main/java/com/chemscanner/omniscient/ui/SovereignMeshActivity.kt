@@ -173,6 +173,13 @@ fun SovereignMeshScreen(
     val activeSecret by globalKnowledge.activeSovereignSecret.collectAsState()
     val isLiFiActive by lifiService.isLinkActive.collectAsState()
     val isStarlinkActive by starlinkMesh.isMeshActive.collectAsState()
+    val satelliteStatus by starlinkMesh.status.collectAsState()
+    val satellitePeer by starlinkMesh.peer.collectAsState()
+    val satelliteResult by starlinkMesh.lastResult.collectAsState()
+    val opticalOutgoing by lifiService.outgoing.collectAsState()
+    var showOptical by remember { mutableStateOf(false) }
+    var showSatellite by remember { mutableStateOf(false) }
+    var satelliteAddress by remember { mutableStateOf("") }
     val meshStatus by globalKnowledge.shadowMeshStatus.collectAsState()
     
     val sovereignGroups by globalKnowledge.sovereignGroups.collectAsState()
@@ -223,6 +230,68 @@ fun SovereignMeshScreen(
         ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (!isGranted) Toast.makeText(context, "Acces refuzat.", Toast.LENGTH_SHORT).show()
+    }
+
+    val voicePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && WireGuard.validSecret(sovereignSecret)) voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
+        else Toast.makeText(context, "Microphone permission denied", Toast.LENGTH_SHORT).show()
+    }
+
+    LaunchedEffect(opticalOutgoing) {
+        if (opticalOutgoing != null) {
+            showOptical = false
+            context.startActivity(Intent(context, OpticalTransferActivity::class.java).putExtra("send", true))
+        }
+    }
+
+    if (showOptical) {
+        AlertDialog(
+            onDismissRequest = { showOptical = false },
+            title = { Text("Optical link · screen / camera") },
+            text = { Text("No torch flashing. Enable optical mode, send a chat message to display its encrypted QR pages, or scan the pages on the second phone. Both phones need the appropriate shared key. No Internet required.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    starlinkMesh.disable()
+                    lifiService.toggleOpticalLink(true)
+                    showOptical = false
+                    context.startActivity(Intent(context, OpticalTransferActivity::class.java))
+                }) { Text("Scan pages") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    lifiService.toggleOpticalLink(!isLiFiActive)
+                    if (!isLiFiActive) starlinkMesh.disable()
+                    showOptical = false
+                }) { Text(if (isLiFiActive) "Disable optical" else "Enable optical") }
+            }
+        )
+    }
+
+    if (showSatellite) {
+        AlertDialog(
+            onDismissRequest = { showSatellite = false },
+            title = { Text("Satellite IP transport") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(satelliteStatus.description)
+                    Text(satelliteResult)
+                    Text("Requires a carrier-provided unrestricted satellite Internet route and a reachable VORTEX peer on TCP 9992. Starlink router Wi-Fi is ordinary networking. No direct ISL or SOS access.")
+                    OutlinedTextField(value = satelliteAddress, onValueChange = { satelliteAddress = it }, label = { Text("Peer IPv4 / IPv6 address") }, singleLine = true)
+                    if (satellitePeer != null) Text("Configured peer: $satellitePeer")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (starlinkMesh.configurePeer(satelliteAddress)) {
+                        lifiService.toggleOpticalLink(false)
+                        showSatellite = false
+                    } else Toast.makeText(context, "Valid IP and Android 15+ required", Toast.LENGTH_LONG).show()
+                }) { Text("Use satellite route") }
+            },
+            dismissButton = {
+                TextButton(onClick = { starlinkMesh.disable(); showSatellite = false }) { Text("Use local mesh") }
+            }
+        )
     }
 
     LaunchedEffect(Unit) {
@@ -348,7 +417,9 @@ fun SovereignMeshScreen(
                         IconButton(onClick = {
                             if (!shadowLinkActive) {
                                 if (WireGuard.validSecret(sovereignSecret)) {
-                                    voiceEngine.startShadowVoiceLink(sovereignSecret)
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                                        voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
+                                    else voicePermission.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
                                     Toast.makeText(context, "XILON KEY REQUIRED", Toast.LENGTH_SHORT).show()
                                 }
@@ -359,12 +430,16 @@ fun SovereignMeshScreen(
                             Icon(Icons.Default.RecordVoiceOver, null, tint = if (shadowLinkActive) Color.Magenta else Color.Gray)
                         }
 
-                        IconButton(onClick = { lifiService.toggleOpticalLink(!isLiFiActive) }) {
-                            Icon(Icons.Default.Lightbulb, null, tint = if (isLiFiActive) Color.Yellow else Color.Gray)
+                        IconButton(onClick = { showOptical = true }) {
+                            Icon(Icons.Default.Lightbulb, "Optical screen-camera mode", tint = if (isLiFiActive) Color.Yellow else Color.Gray)
                         }
                         
-                        IconButton(onClick = { /* Starlink is auto-managed */ }) {
-                            Icon(Icons.Default.SatelliteAlt, null, tint = if (isStarlinkActive) Color.Cyan else Color.Gray)
+                        IconButton(onClick = { satelliteAddress = satellitePeer ?: ""; showSatellite = true }) {
+                            Icon(Icons.Default.SatelliteAlt, "Satellite route status", tint = when {
+                                satellitePeer != null && isStarlinkActive -> Color.Cyan
+                                satellitePeer != null -> Color.Yellow
+                                else -> Color.Gray
+                            })
                         }
 
                         IconButton(onClick = { Toast.makeText(context, "VPN not validated; disabled", Toast.LENGTH_SHORT).show() }) {
@@ -378,6 +453,11 @@ fun SovereignMeshScreen(
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
                 )
                 
+                Text(when {
+                    isLiFiActive -> "OPTICAL · QR screen-camera"
+                    satellitePeer != null -> "SATELLITE · " + if (isStarlinkActive) "network available" else "network unavailable"
+                    else -> "LOCAL · VORTEX P2P"
+                }, color = Color.Cyan, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 Text("ALPHA · Shared-key chat, not audited end-to-end privacy", color = Color.Yellow,
                     fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 LazyRow(
@@ -491,7 +571,8 @@ fun SovereignMeshScreen(
                                         messageText = ""
                                     }
                                 },
-                                enabled = WireGuard.validSecret(sovereignSecret)
+                                enabled = WireGuard.validSecret(sovereignSecret) && meshStatus.isDarkRelayActive &&
+                                    (!isLiFiActive || opticalOutgoing == null) && (satellitePeer == null || isStarlinkActive)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (WireGuard.validSecret(sovereignSecret)) Color.Cyan else Color.Gray)
                             }
@@ -650,3 +731,4 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
