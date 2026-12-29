@@ -94,3 +94,5 @@ Local artificial intelligence and Mentor Council AI are explicitly OUT OF SCOPE 
 - Next: verify CI, fix compilation/lint if necessary, test actual two-phone QR contact verification and persistence/restart/strict mode/group key mismatch, then design audited versioned authenticated individual session establishment and ratchet without reusing the original unauthenticated/mutation-before-authentication mistakes. Calls / relay / physical transport tests remain outstanding. No release published.
 
 - Exact U09 source SHA: 945b060477396f9819aaee1dbeaaa80a2113cff8; CI https://github.com/Xilonalpha/VORTEX-GOLD/actions/runs/52589248902 queued at verification. Main independently verified unchanged at 3652083b0cb9a37a82458776a2d235b732f127bf. Last fully verified CI is U08 follow-up; U09 APK not yet accepted.
+
+- U09 CI live verification: job 162726124677, independent cumulative JVM step completed SUCCESS; assembleDebug in progress; signature, APK upload, Android JUnit and lint pending. U08 artifact 18151419110 and diagnostics 18153407158 confirmed present, not expired. No U09 APK delivered yet.
