@@ -6,8 +6,6 @@ import com.google.zxing.*;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.qrcode.QRCodeReader;
-import com.google.zxing.qrcode.QRCodeWriter;
-import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
 import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.junit.Test;
 import java.nio.charset.StandardCharsets;
@@ -17,10 +15,11 @@ import static org.junit.Assert.*;
 
 public class OpticalPqIntegrationTest {
     @Test public void actualPqEnvelopeThroughQrImages() throws Exception {
-        for (int i = 0; i < 4; i++) roundTrip();
+        for (int i = 0; i < 4; i++) roundTrip(false);
+        for (int i = 0; i < 4; i++) roundTrip(true);
     }
 
-    private void roundTrip() throws Exception {
+    private void roundTrip(boolean legacy) throws Exception {
         SecureRandom rng = new SecureRandom();
         var identity = PqEnvelope.newIdentity(rng);
         byte[] key = WireGuard.secret(WireGuard.randomSecret());
@@ -30,14 +29,13 @@ public class OpticalPqIntegrationTest {
                 (DilithiumPublicKeyParameters) identity.getPublic(),
                 (DilithiumPrivateKeyParameters) identity.getPrivate(), now, rng);
         String payload = "{\"type\":\"vortex-ce-v2\",\"payload\":\"" + Base64.getEncoder().encodeToString(sealed) + "\"}";
-        List<String> pages = OpticalFrames.encode(payload);
+        List<String> pages = legacy ? OpticalFrames.encodeLegacy(payload) : OpticalFrames.encode(payload);
         assertTrue(pages.size() > 10);
         Collections.shuffle(pages, new Random(12));
         OpticalFrames.Receiver receiver = new OpticalFrames.Receiver();
         String completed = null;
         for (String page : pages) {
-            BitMatrix matrix = new QRCodeWriter().encode(page, BarcodeFormat.QR_CODE, 900, 900,
-                    Map.of(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M, EncodeHintType.MARGIN, 4));
+            BitMatrix matrix = OpticalQrCodec.encode(page);
             int w = matrix.getWidth(), h = matrix.getHeight();
             int[] pixels = new int[w * h];
             for (int y=0;y<h;y++) for (int x=0;x<w;x++) pixels[y*w+x] = matrix.get(x,y) ? 0xff000000 : 0xffffffff;
@@ -54,4 +52,5 @@ public class OpticalPqIntegrationTest {
         assertArrayEquals(plain, PqEnvelope.verify(reconstructed, now).open(key));
     }
 }
+
 

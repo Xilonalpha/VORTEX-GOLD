@@ -3,6 +3,7 @@ package com.chemscanner.omniscient.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,13 +17,13 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.chemscanner.omniscient.marrow.services.LiFiService
 import com.chemscanner.omniscient.optical.OpticalFrames
+import com.chemscanner.omniscient.optical.OpticalQrCodec
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.ResultPoint
-import com.google.zxing.EncodeHintType
 import com.google.zxing.DecodeHintType
-import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.journeyapps.barcodescanner.BarcodeCallback
 import com.journeyapps.barcodescanner.BarcodeEncoder
 import com.journeyapps.barcodescanner.BarcodeResult
@@ -30,6 +31,11 @@ import com.journeyapps.barcodescanner.DecoratedBarcodeView
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @AndroidEntryPoint
 class OpticalTransferActivity : ComponentActivity() {
@@ -42,6 +48,7 @@ class OpticalTransferActivity : ComponentActivity() {
     private var send: LiFiService.Transfer? = null
     private var page = 0
     private var automatic = true
+    private var renderJob: Job? = null
     private var resumed = false
     private var received = false
     private var scanReceipt = false
@@ -65,6 +72,10 @@ class OpticalTransferActivity : ComponentActivity() {
                 status.text = "Transfer expired or cancelled"
                 image?.setImageDrawable(null)
                 optical.clearOutgoing()
+                return
+            }
+            if (renderJob?.isActive == true) {
+                handler.postDelayed(this, 200)
                 return
             }
             if (automatic) {
@@ -112,7 +123,6 @@ class OpticalTransferActivity : ComponentActivity() {
                     startActivity(android.content.Intent(this, OpticalTransferActivity::class.java).putExtra("scanReceipt", true))
             }
             button("Close / cancel transmission") { optical.clearOutgoing(); finish() }
-            showPage()
         } else {
             if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
                 status.text = "No camera available on this device"
@@ -183,12 +193,29 @@ class OpticalTransferActivity : ComponentActivity() {
         if (!optical.isLinkActive.value || optical.outgoing.value !== transfer || SystemClock.elapsedRealtime() >= transfer.deadlineElapsed) {
             image?.setImageDrawable(null); status.text = "Transfer expired or cancelled"; return
         }
-        try {
-            val bitmap = BarcodeEncoder().encodeBitmap(transfer.frames[page], BarcodeFormat.QR_CODE, 900, 900,
-                mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 4))
-            image?.setImageBitmap(bitmap)
-            status.text = "Page ${page + 1}/${transfer.frames.size} · ${if (automatic) "auto" else "paused"} · awaiting receiver"
-        } catch (_: Exception) { image?.setImageDrawable(null); status.text = "QR generation failed"; automatic = false }
+        renderJob?.cancel()
+        val requestedPage = page
+        image?.setImageDrawable(null)
+        status.text = "Preparing page ${requestedPage + 1}/${transfer.frames.size}"
+        renderJob = lifecycleScope.launch {
+            try {
+                val bitmap = withContext(Dispatchers.Default) {
+                    BarcodeEncoder().createBitmap(OpticalQrCodec.encode(transfer.frames[requestedPage]))
+                }
+                if (!resumed || requestedPage != page || optical.outgoing.value !== transfer ||
+                    !optical.isLinkActive.value || transfer.confirmed ||
+                    SystemClock.elapsedRealtime() >= transfer.deadlineElapsed) return@launch
+                image?.setImageBitmap(bitmap)
+                (image?.drawable as? BitmapDrawable)?.isFilterBitmap = false
+                status.text = "Page ${requestedPage + 1}/${transfer.frames.size} · ${if (automatic) "auto" else "paused"} · awaiting receiver"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                image?.setImageDrawable(null)
+                status.text = "QR generation failed — retry this page"
+                automatic = false
+            }
+        }
     }
     override fun onResume() {
         super.onResume(); resumed = true
@@ -196,7 +223,7 @@ class OpticalTransferActivity : ComponentActivity() {
         if (send != null) { showPage(); handler.postDelayed(tick, 1300) }
     }
     override fun onPause() {
-        resumed = false; handler.removeCallbacks(tick); scanner?.pause(); super.onPause()
+        resumed = false; renderJob?.cancel(); image?.takeIf { send != null }?.setImageDrawable(null); handler.removeCallbacks(tick); scanner?.pause(); super.onPause()
     }
     override fun onDestroy() {
         handler.removeCallbacks(tick)
@@ -204,5 +231,6 @@ class OpticalTransferActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
+
 
 
