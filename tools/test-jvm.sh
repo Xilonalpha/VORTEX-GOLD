@@ -17,3 +17,6 @@ java -cp "$tmp" OpticalReceiptTests
 
 
 java -cp "$tmp" OnionSocksTests
+
+"${compiler[@]}" -source 17 -target 17 -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/GattFragmentCodec.java tools/GattFragmentTests.java
+java -cp "$tmp" com.chemscanner.omniscient.transport.GattFragmentTests
