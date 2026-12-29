@@ -8,3 +8,6 @@ class HeliosSyncService
 class QuantumIotBridge
 
 
+
+
+class TorManager { class Route; val route: kotlinx.coroutines.flow.StateFlow<Route?> get() = error("compile fixture"); fun stopTor(): Unit = error("compile fixture"); suspend fun send(payload: String, selected: Route): Boolean = error("compile fixture") }

@@ -52,6 +52,7 @@ class ShadowMeshService @Inject constructor(
     private val blockchainNotary: BlockchainNotaryService,
     private val starlinkService: Lazy<StarlinkService>,
     private val starlinkMesh: Lazy<StarlinkMeshService>,
+    private val torManager: Lazy<TorManager>,
     private val lifiService: Lazy<LiFiService>,
     private val heliosSync: Lazy<HeliosSyncService>,
     private val iotBridge: Lazy<QuantumIotBridge>,
@@ -168,6 +169,7 @@ class ShadowMeshService @Inject constructor(
         voiceEngine.get().cancelRecording()
         lifiService.get().toggleOpticalLink(false)
         starlinkMesh.get().disable()
+        torManager.get().stopTor()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
         peerPublicKeys.clear()
         replay.clear()
@@ -194,6 +196,12 @@ class ShadowMeshService @Inject constructor(
         if (!isGhostModeActive || !WireGuard.validSecret(secret) || text.isBlank() || text.length > 16000 || !textSlots.tryAcquire()) { onSubmitted?.invoke(false); return }
         val epoch = sessionEpoch.get()
         val selectedSatellitePeer = starlinkMesh.get().peer.value
+        val selectedOnion = torManager.get().route.value
+        // Reject stale UI route selection; never silently fall back to local.
+        if (useLiFi != lifiService.get().isLinkActive.value ||
+            (if (useLiFi) 1 else 0) + (if (selectedSatellitePeer != null) 1 else 0) + (if (selectedOnion != null) 1 else 0) > 1) {
+            textSlots.release(); onSubmitted?.invoke(false); return
+        }
         scope.launch {
             var submitted = false
             try {
@@ -202,9 +210,13 @@ class ShadowMeshService @Inject constructor(
                 val encrypted = encrypt("G_MSG|$targetId|$text", secret)
                 if (encrypted == "ERROR_ENCRYPTING") { globalKnowledge.logEvent("SYSTEM", "Encryption rejected", 3); return@launch }
                 if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
+                if (useLiFi != lifiService.get().isLinkActive.value ||
+                    selectedSatellitePeer != starlinkMesh.get().peer.value ||
+                    selectedOnion !== torManager.get().route.value) return@launch
                 submitted = when {
                     useLiFi -> lifiService.get().transmitData(encrypted, secret)
                     selectedSatellitePeer != null -> starlinkMesh.get().sendViaSatellite(encrypted, selectedSatellitePeer)
+                    selectedOnion != null -> torManager.get().send(encrypted, selectedOnion)
                     else -> {
                         val writes = p2pEngine.get().broadcastMessageAwait(encrypted)
                         globalKnowledge.logEvent("SYSTEM", "Local socket writes: $writes (not delivery confirmation)", 3)
@@ -220,7 +232,7 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun localMediaAllowed(): Boolean = isGhostModeActive &&
-        !lifiService.get().isLinkActive.value && starlinkMesh.get().peer.value == null
+        !lifiService.get().isLinkActive.value && starlinkMesh.get().peer.value == null && torManager.get().route.value == null
 
     fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
         if (!localMediaAllowed() || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) return
@@ -432,5 +444,6 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 
 

@@ -68,6 +68,7 @@ class SovereignMeshActivity : ComponentActivity() {
     @Inject lateinit var blockchainNotary: BlockchainNotaryService
     @Inject lateinit var externalBridge: ExternalBridgeService
     @Inject lateinit var starlinkMesh: StarlinkMeshService
+    @Inject lateinit var torManager: TorManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,7 +96,8 @@ class SovereignMeshActivity : ComponentActivity() {
                         voiceEngine = voiceEngine,
                         blockchainNotary = blockchainNotary,
                         externalBridge = externalBridge,
-                        starlinkMesh = starlinkMesh
+                        starlinkMesh = starlinkMesh,
+                        torManager = torManager
                     ) { finish() }
                 }
             }
@@ -171,6 +173,7 @@ fun SovereignMeshScreen(
     blockchainNotary: BlockchainNotaryService,
     externalBridge: ExternalBridgeService,
     starlinkMesh: StarlinkMeshService,
+    torManager: TorManager,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -181,6 +184,15 @@ fun SovereignMeshScreen(
     val isStarlinkActive by starlinkMesh.isMeshActive.collectAsState()
     val satelliteStatus by starlinkMesh.status.collectAsState()
     val satellitePeer by starlinkMesh.peer.collectAsState()
+    val onionRoute by torManager.route.collectAsState()
+    val onionReady by torManager.isTorReady.collectAsState()
+    var platformVpnConnected by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            platformVpnConnected = PlatformVpnController.status(context).connected
+            kotlinx.coroutines.delay(2000)
+        }
+    }
     val satelliteResult by starlinkMesh.lastResult.collectAsState()
     val opticalOutgoing by lifiService.outgoing.collectAsState()
     var showOptical by remember { mutableStateOf(false) }
@@ -209,7 +221,7 @@ fun SovereignMeshScreen(
     var isRecording by remember { mutableStateOf(false) }
     
     val shadowLinkActive by voiceEngine.isShadowLinkActive.collectAsState()
-    val localMediaAllowed = meshStatus.isDarkRelayActive && !isLiFiActive && satellitePeer == null
+    val localMediaAllowed = meshStatus.isDarkRelayActive && !isLiFiActive && satellitePeer == null && onionRoute == null
     var voicePermissionRoute by remember { mutableStateOf<String?>(null) }
     var voicePermissionKey by remember { mutableStateOf<String?>(null) }
     var showPurgeConfirmation by remember { mutableStateOf(false) }
@@ -283,6 +295,7 @@ fun SovereignMeshScreen(
             text = { Text("No torch flashing. Enable optical mode, send a chat message to display its encrypted QR pages, or scan the pages on the second phone. Both phones need the appropriate shared key. No Internet required.") },
             confirmButton = {
                 TextButton(onClick = {
+                    torManager.stopTor()
                     starlinkMesh.disable()
                     lifiService.toggleOpticalLink(true)
                     showOptical = false
@@ -292,7 +305,7 @@ fun SovereignMeshScreen(
             dismissButton = {
                 TextButton(onClick = {
                     lifiService.toggleOpticalLink(!isLiFiActive)
-                    if (!isLiFiActive) starlinkMesh.disable()
+                    if (!isLiFiActive) { starlinkMesh.disable(); torManager.stopTor() }
                     showOptical = false
                 }) { Text(if (isLiFiActive) "Disable optical" else "Enable optical") }
             }
@@ -315,13 +328,14 @@ fun SovereignMeshScreen(
             confirmButton = {
                 TextButton(onClick = {
                     if (starlinkMesh.configurePeer(satelliteAddress)) {
+                        torManager.stopTor()
                         lifiService.toggleOpticalLink(false)
                         showSatellite = false
                     } else Toast.makeText(context, "Valid IP and Android 15+ required", Toast.LENGTH_LONG).show()
                 }) { Text("Use satellite route") }
             },
             dismissButton = {
-                TextButton(onClick = { starlinkMesh.disable(); showSatellite = false }) { Text("Use local mesh") }
+                TextButton(onClick = { starlinkMesh.disable(); torManager.stopTor(); lifiService.toggleOpticalLink(false); showSatellite = false }) { Text("Use local mesh") }
             }
         )
     }
@@ -477,8 +491,13 @@ fun SovereignMeshScreen(
                             })
                         }
 
-                        IconButton(onClick = { Toast.makeText(context, "VPN not validated; disabled", Toast.LENGTH_SHORT).show() }) {
-                            Icon(Icons.Default.Security, "VPN disabled", tint = Color.Gray)
+                        IconButton(onClick = { context.startActivity(Intent(context, PrivacyTransportActivity::class.java)) }) {
+                            Icon(Icons.Default.Security, "Onion / IKEv2 VPN", tint = when {
+                                platformVpnConnected -> Color.Green
+                                onionRoute != null && onionReady -> Color.Cyan
+                                onionRoute != null -> Color.Yellow
+                                else -> Color.Gray
+                            })
                         }
 
                         IconButton(onClick = { showPurgeConfirmation = true }) {
@@ -491,8 +510,10 @@ fun SovereignMeshScreen(
                 Text(when {
                     isLiFiActive -> "OPTICAL · QR screen-camera"
                     satellitePeer != null -> "SATELLITE · " + if (isStarlinkActive) "network available" else "network unavailable"
+                    onionRoute != null -> "ONION · configured SOCKS5 route"
                     else -> "LOCAL · VORTEX P2P"
                 }, color = Color.Cyan, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                if (platformVpnConnected) Text("VPN · Android reports IKEv2 connected", color = Color.Green, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 Text("ALPHA · Shared-key chat, not audited end-to-end privacy", color = Color.Yellow,
                     fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 LazyRow(
@@ -775,5 +796,6 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
 
 

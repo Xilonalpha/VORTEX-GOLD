@@ -8,6 +8,7 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.software.ipsec_tunnels" android:required="false" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -50,6 +51,8 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".ui.PrivacyTransportActivity" android:exported="false" />
+
         <activity android:name=".ui.OpticalTransferActivity" android:exported="false" android:screenOrientation="fullSensor" />
 
         <activity
@@ -90,4 +93,5 @@
     </application>
 
 </manifest>
+
 
