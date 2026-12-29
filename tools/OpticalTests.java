@@ -7,8 +7,9 @@ public class OpticalTests {
     static int checks;
     static void check(boolean yes) { if (!yes) throw new AssertionError("check " + (checks+1)); checks++; }
     static void rejects(Runnable r) { try { r.run(); } catch(IllegalArgumentException ex) { checks++; return; } throw new AssertionError("accepted invalid"); }
-    static String transfer(String payload) {
-        List<String> frames = OpticalFrames.encode(payload);
+    static String transfer(String payload) { return transfer(payload, false); }
+    static String transfer(String payload, boolean legacy) {
+        List<String> frames = legacy ? OpticalFrames.encodeLegacy(payload) : OpticalFrames.encode(payload);
         Collections.shuffle(frames, new Random(7));
         OpticalFrames.Receiver r = new OpticalFrames.Receiver();
         String result = null;
@@ -28,6 +29,13 @@ public class OpticalTests {
         check(unicode.equals(transfer(unicode)));
         String max = "Z".repeat(OpticalFrames.MAX_BYTES);
         check(max.equals(transfer(max)));
+        check(max.equals(transfer(max, true)));
+        check(pq.equals(transfer(pq, true)));
+        check(OpticalFrames.encode(pq).get(0).startsWith("VXOPT2|"));
+        check(OpticalFrames.encodeLegacy(pq).get(0).startsWith("VXOPT1|"));
+        OpticalFrames.Receiver mixed = new OpticalFrames.Receiver();
+        mixed.accept(OpticalFrames.encode(pq).get(0), 0);
+        rejects(() -> mixed.accept(OpticalFrames.encodeLegacy(pq).get(0), 1));
         rejects(() -> OpticalFrames.encode(""));
         rejects(() -> OpticalFrames.encode(max+"X"));
         List<String> f = OpticalFrames.encode(pq);

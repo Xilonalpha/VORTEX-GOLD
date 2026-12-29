@@ -195,6 +195,7 @@ fun SovereignMeshScreen(
     }
     val satelliteResult by starlinkMesh.lastResult.collectAsState()
     val opticalOutgoing by lifiService.outgoing.collectAsState()
+    val legacyOpticalPages by lifiService.legacyPages.collectAsState()
     var showOptical by remember { mutableStateOf(false) }
     var showSatellite by remember { mutableStateOf(false) }
     var satelliteAddress by remember { mutableStateOf("") }
@@ -292,7 +293,14 @@ fun SovereignMeshScreen(
         AlertDialog(
             onDismissRequest = { showOptical = false },
             title = { Text("Optical link · screen / camera") },
-            text = { Text("No torch flashing. Enable optical mode, send a chat message to display its encrypted QR pages, or scan the pages on the second phone. Both phones need the appropriate shared key. No Internet required.") },
+            text = {
+                Column {
+                    Text("No torch flashing. Send a chat message to display encrypted QR pages, or scan pages on the second phone. Both phones need the same chat key. No Internet required.")
+                    TextButton(onClick = { lifiService.setLegacyPages(!legacyOpticalPages) }, enabled = opticalOutgoing == null) {
+                        Text(if (legacyOpticalPages) "Legacy CE pages selected (tap for smaller pages)" else "Smaller QR pages selected (tap for CE compatibility)")
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     torManager.stopTor()

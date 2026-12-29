@@ -71,7 +71,8 @@ class OpticalTransferActivity : ComponentActivity() {
                 page = (page + 1) % transfer.frames.size
                 showPage()
             }
-            handler.postDelayed(this, 1300)
+            val interval = ((OpticalFrames.TIMEOUT_MS - 20_000L) / transfer.frames.size).coerceIn(600L, 1300L)
+            handler.postDelayed(this, interval)
         }
     }
 

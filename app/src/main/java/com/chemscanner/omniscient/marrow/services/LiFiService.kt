@@ -26,6 +26,10 @@ class LiFiService @Inject constructor(
     private val _outgoing = MutableStateFlow<Transfer?>(null)
     val outgoing = _outgoing.asStateFlow()
 
+    private val _legacyPages = MutableStateFlow(false)
+    val legacyPages = _legacyPages.asStateFlow()
+    @Synchronized fun setLegacyPages(legacy: Boolean) { _legacyPages.value = legacy }
+
     @Synchronized fun toggleOpticalLink(active: Boolean) {
         _isLinkActive.value = active
         if (!active) _outgoing.value = null
@@ -41,7 +45,7 @@ class LiFiService @Inject constructor(
         return try {
             val root = WireGuard.secret(secret) ?: return false
             val receipt = try { OpticalReceipt.create(root, payload) } finally { root.fill(0) }
-            _outgoing.value = Transfer(OpticalFrames.encode(payload), SystemClock.elapsedRealtime() + OpticalFrames.TIMEOUT_MS, receipt)
+            _outgoing.value = Transfer(if (_legacyPages.value) OpticalFrames.encodeLegacy(payload) else OpticalFrames.encode(payload), SystemClock.elapsedRealtime() + OpticalFrames.TIMEOUT_MS, receipt)
             globalKnowledge.logEvent("LIFI", "Optical pages ready; delivery not confirmed", 3)
             true
         } catch (_: IllegalArgumentException) {
@@ -64,4 +68,5 @@ class LiFiService @Inject constructor(
         else onResult(null)
     }
 }
+
 
