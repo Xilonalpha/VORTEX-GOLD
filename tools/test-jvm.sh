@@ -30,3 +30,7 @@ java -cp "$tmp" com.chemscanner.omniscient.transport.WifiDirectWireTests
 java -cp "$tmp" com.chemscanner.omniscient.transport.AcousticModemTests
 "${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/optical/TorchProbe.java tools/TorchProbeTests.java
 java -cp "$tmp" com.chemscanner.omniscient.optical.TorchProbeTests
+
+
+"${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/security/ContactTrust.java tools/ContactTrustTests.java
+java -cp "$tmp" com.chemscanner.omniscient.security.ContactTrustTests

@@ -524,6 +524,9 @@ fun SovereignMeshScreen(
                     ExplicitTransportRouter.Route.CONFLICT -> "ROUTE CONFLICT · select only one transport"
                     ExplicitTransportRouter.Route.LOCAL_MESH -> "LOCAL · VORTEX P2P"
                 }, color = if (selectedRoute == ExplicitTransportRouter.Route.CONFLICT) Color.Yellow else Color.Cyan, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                TextButton(onClick = { context.startActivity(Intent(context, ContactTrustActivity::class.java)) }) {
+                    Text("Identity · verified contacts")
+                }
                 TextButton(onClick = { context.startActivity(Intent(context, BleTransferActivity::class.java)) }) {
                     Text("Bluetooth · direct link")
                 }
@@ -820,6 +823,7 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
 
 
 

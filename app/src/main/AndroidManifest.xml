@@ -60,6 +60,8 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".ui.ContactTrustActivity" android:exported="false" />
+
         <activity android:name=".ui.TorchProbeActivity" android:exported="false" />
 
         <activity android:name=".ui.AcousticTransferActivity" android:exported="false" />
@@ -110,6 +112,7 @@
     </application>
 
 </manifest>
+
 
 
 

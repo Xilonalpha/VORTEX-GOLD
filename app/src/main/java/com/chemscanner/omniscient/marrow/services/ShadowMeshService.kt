@@ -21,6 +21,7 @@ import com.chemscanner.omniscient.security.WireGuard
 import com.chemscanner.omniscient.security.PqEnvelope
 import com.chemscanner.omniscient.security.ChunkAssembler
 import com.chemscanner.omniscient.security.SecretStore
+import com.chemscanner.omniscient.security.ContactTrust
 import com.chemscanner.omniscient.transport.BleDeliveryReceipt
 import com.chemscanner.omniscient.transport.WifiDirectWire
 import com.chemscanner.omniscient.transport.AcousticFrames
@@ -152,6 +153,33 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun getMyNodeId(): String = myNodeId
+
+    // Read the sealed state on demand; no stale in-memory trust after local purge.
+    private val trustLock = Any()
+    private fun readTrust(): ContactTrust = SecretStore(context).getStrict("contact_trust_v1")
+        ?.let { ContactTrust.decode(it) } ?: ContactTrust.empty()
+
+    fun identityCard(): String? = myDilithiumPublicKey?.let { ContactTrust.card(it.encoded) }
+    fun contactTrust(): ContactTrust = synchronized(trustLock) { readTrust() }
+    fun pinContact(card: String): ContactTrust = synchronized(trustLock) {
+        require(card != identityCard()) { "Cannot pin your own identity" }
+        val next = readTrust().pin(card)
+        SecretStore(context).put("contact_trust_v1", next.encode())
+        next
+    }
+    fun removeContact(id: String): ContactTrust = synchronized(trustLock) {
+        val next = readTrust().remove(id)
+        SecretStore(context).put("contact_trust_v1", next.encode())
+        next
+    }
+    fun setVerifiedOnly(enabled: Boolean): ContactTrust = synchronized(trustLock) {
+        val next = readTrust().withStrict(enabled)
+        SecretStore(context).put("contact_trust_v1", next.encode())
+        next
+    }
+    private fun acceptsContact(id: String, pk: ByteArray): Boolean = synchronized(trustLock) {
+        readTrust().allows(id, pk)
+    }
 
     @Synchronized fun activateShadowMesh(reason: String) {
         if (isGhostModeActive || myDilithiumPrivateKey == null || myDilithiumPublicKey == null || !globalKnowledge.checkInitialLicenseState()) return
@@ -331,6 +359,7 @@ class ShadowMeshService @Inject constructor(
                 val id = packet.nodeId
                 if (id == myNodeId) return@launch
                 val pk = packet.publicKey()
+                if (!acceptsContact(id, pk)) return@launch
                 val pub = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, pk)
                 val secrets = linkedSetOf(globalKnowledge.activeSovereignSecret.value, globalKnowledge.masterSovereignSecret.value)
                 secrets.addAll(globalKnowledge.sovereignGroups.value.map { it.sharedSecret }.take(16))
@@ -341,7 +370,7 @@ class ShadowMeshService @Inject constructor(
                         runCatching { String(packet.open(root), Charsets.UTF_8) }.getOrNull()
                     } finally { root.fill(0) }
                     if (plain == null) continue
-                    if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
+                    if (!isGhostModeActive || sessionEpoch.get() != epoch || !acceptsContact(id, pk)) return@launch
                     if ((source == MessageSource.BLE || source == MessageSource.WIFI_DIRECT || source == MessageSource.ACOUSTIC) && !plain.startsWith("G_MSG|")) return@launch
                     if ((source == MessageSource.WIFI_DIRECT || source == MessageSource.ACOUSTIC) && plain.split("|", limit = 3).getOrNull(1) != directRoute) return@launch
                     if (!replay.accept(hashPayload(Base64.encodeToString(packet.signedBytes(), Base64.NO_WRAP)), now)) return@launch
@@ -475,6 +504,7 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 
 
 
