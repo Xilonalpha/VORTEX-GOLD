@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Quantum Hexagon -->
+    <path
+        android:strokeColor="#00FFFF"
+        android:strokeWidth="2"
+        android:pathData="M54,20 L84,37 L84,71 L54,88 L24,71 L24,37 Z" />
+
+    <!-- Inner Delta (Sovereign Symbol) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,35 L72,68 L36,68 Z" />
+
+    <!-- Core Node Pulse -->
+    <path
+        android:fillColor="#00FFFF"
+        android:pathData="M54,54 m-5,0 a5,5 0 1,1 10,0 a5,5 0 1,1 -10,0" />
+
+    <!-- Radiating Mesh Connections -->
+    <path
+        android:strokeColor="#00FFFF"
+        android:strokeWidth="1"
+        android:strokeLineCap="round"
+        android:pathData="M54,20 L54,35 M84,37 L72,48 M84,71 L72,68 M54,88 L54,75 M24,71 L36,68 M24,37 L36,48" />
+
+</vector>
