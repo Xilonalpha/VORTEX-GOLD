@@ -89,7 +89,7 @@ class ShadowMeshService @Inject constructor(
         private const val CHUNK_SIZE = 1024
     }
 
-    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL }
+    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL, BLE }
 
     init {
         try { loadIdentity() } catch (_: Exception) {
@@ -331,6 +331,7 @@ class ShadowMeshService @Inject constructor(
                     } finally { root.fill(0) }
                     if (plain == null) continue
                     if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
+                    if (source == MessageSource.BLE && !plain.startsWith("G_MSG|")) return@launch
                     if (!replay.accept(hashPayload(Base64.encodeToString(packet.signedBytes(), Base64.NO_WRAP)), now)) return@launch
                     if (peerPublicKeys.size >= 128 && !peerPublicKeys.containsKey(id)) return@launch
                     peerPublicKeys[id] = pub
@@ -444,6 +445,7 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 
 
 

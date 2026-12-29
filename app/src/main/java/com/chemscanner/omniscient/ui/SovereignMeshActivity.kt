@@ -513,6 +513,9 @@ fun SovereignMeshScreen(
                     onionRoute != null -> "ONION · configured SOCKS5 route"
                     else -> "LOCAL · VORTEX P2P"
                 }, color = Color.Cyan, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                TextButton(onClick = { context.startActivity(Intent(context, BleTransferActivity::class.java)) }) {
+                    Text("Bluetooth · direct link")
+                }
                 if (platformVpnConnected) Text("VPN · Android reports IKEv2 connected", color = Color.Green, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 Text("ALPHA · Shared-key chat, not audited end-to-end privacy", color = Color.Yellow,
                     fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
@@ -796,6 +799,7 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
 
 
 
