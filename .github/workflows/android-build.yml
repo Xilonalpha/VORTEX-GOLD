@@ -1,7 +1,7 @@
 name: VORTEX GOLD Android CI
 on:
   push:
-    branches: [main]
+    branches: [main, ultimate-integration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: VORTEX-GOLD-CE-debug
+          name: ${{ github.ref_name == 'ultimate-integration' && 'VORTEX-GOLD-Ultimate-integration-debug' || 'VORTEX-GOLD-CE-debug' }}
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/app-debug.apk.sha256
