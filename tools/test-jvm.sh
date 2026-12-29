@@ -23,3 +23,5 @@ java -cp "$tmp" com.chemscanner.omniscient.transport.GattFragmentTests
 
 "${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/{BleDeliveryReceipt,ExplicitTransportRouter}.java tools/BleReceiptTests.java
 java -cp "$tmp" com.chemscanner.omniscient.transport.BleReceiptTests
+"${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/WifiDirectWire.java tools/WifiDirectWireTests.java
+java -cp "$tmp" com.chemscanner.omniscient.transport.WifiDirectWireTests

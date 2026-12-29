@@ -22,6 +22,7 @@ import com.chemscanner.omniscient.security.PqEnvelope
 import com.chemscanner.omniscient.security.ChunkAssembler
 import com.chemscanner.omniscient.security.SecretStore
 import com.chemscanner.omniscient.transport.BleDeliveryReceipt
+import com.chemscanner.omniscient.transport.WifiDirectWire
 import com.chemscanner.omniscient.transport.ExplicitTransportRouter
 import android.os.SystemClock
 import java.util.concurrent.Semaphore
@@ -91,7 +92,7 @@ class ShadowMeshService @Inject constructor(
         private const val CHUNK_SIZE = 1024
     }
 
-    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL, BLE }
+    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL, BLE, WIFI_DIRECT }
 
     init {
         try { loadIdentity() } catch (_: Exception) {
@@ -309,13 +310,14 @@ class ShadowMeshService @Inject constructor(
 
     fun playLastVoice() = voiceEngine.get().playLastVoice()
 
-    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null, onBleReceipt: ((ByteArray?) -> Unit)? = null) {
-        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); onBleReceipt?.invoke(null); return }
+    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null, onBleReceipt: ((ByteArray?) -> Unit)? = null, onDirectReceipt: ((ByteArray?) -> Unit)? = null, directSecret: String? = null, directRoute: String? = null) {
+        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); onBleReceipt?.invoke(null); onDirectReceipt?.invoke(null); return }
         val epoch = sessionEpoch.get()
         scope.launch {
             var accepted = false
             var opticalReceipt: String? = null
             var bleReceipt: ByteArray? = null
+            var directReceipt: ByteArray? = null
             try {
                 val json = JSONObject(payload)
                 require(json.getString("type") == "vortex-ce-v2")
@@ -330,13 +332,15 @@ class ShadowMeshService @Inject constructor(
                 val secrets = linkedSetOf(globalKnowledge.activeSovereignSecret.value, globalKnowledge.masterSovereignSecret.value)
                 secrets.addAll(globalKnowledge.sovereignGroups.value.map { it.sharedSecret }.take(16))
                 for (secret in secrets) {
+                    if (source == MessageSource.WIFI_DIRECT && secret != directSecret) continue
                     val root = WireGuard.secret(secret) ?: continue
                     val plain = try {
                         runCatching { String(packet.open(root), Charsets.UTF_8) }.getOrNull()
                     } finally { root.fill(0) }
                     if (plain == null) continue
                     if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                    if (source == MessageSource.BLE && !plain.startsWith("G_MSG|")) return@launch
+                    if ((source == MessageSource.BLE || source == MessageSource.WIFI_DIRECT) && !plain.startsWith("G_MSG|")) return@launch
+                    if (source == MessageSource.WIFI_DIRECT && plain.split("|", limit = 3).getOrNull(1) != directRoute) return@launch
                     if (!replay.accept(hashPayload(Base64.encodeToString(packet.signedBytes(), Base64.NO_WRAP)), now)) return@launch
                     if (peerPublicKeys.size >= 128 && !peerPublicKeys.containsKey(id)) return@launch
                     peerPublicKeys[id] = pub
@@ -362,6 +366,12 @@ class ShadowMeshService @Inject constructor(
                                             finally { root.fill(0) }
                                         }
                                     }
+                                    if (source == MessageSource.WIFI_DIRECT && onDirectReceipt != null) {
+                                        WireGuard.secret(secret)?.let { root ->
+                                            try { directReceipt = WifiDirectWire.receipt(root, payload) }
+                                            finally { root.fill(0) }
+                                        }
+                                    }
                                     sendIncomingNotification(id, parts[2])
                                 }
                             }
@@ -374,7 +384,7 @@ class ShadowMeshService @Inject constructor(
                     break
                 }
             } catch (_: Exception) { Timber.w("VORTEX: rejected packet") }
-            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt); onBleReceipt?.invoke(bleReceipt) }
+            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt); onBleReceipt?.invoke(bleReceipt); onDirectReceipt?.invoke(directReceipt) }
         }
     }
 
