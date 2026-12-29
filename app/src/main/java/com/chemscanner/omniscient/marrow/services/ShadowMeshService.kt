@@ -21,6 +21,8 @@ import com.chemscanner.omniscient.security.WireGuard
 import com.chemscanner.omniscient.security.PqEnvelope
 import com.chemscanner.omniscient.security.ChunkAssembler
 import com.chemscanner.omniscient.security.SecretStore
+import com.chemscanner.omniscient.transport.BleDeliveryReceipt
+import com.chemscanner.omniscient.transport.ExplicitTransportRouter
 import android.os.SystemClock
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicLong
@@ -198,8 +200,9 @@ class ShadowMeshService @Inject constructor(
         val selectedSatellitePeer = starlinkMesh.get().peer.value
         val selectedOnion = torManager.get().route.value
         // Reject stale UI route selection; never silently fall back to local.
+        val selectedRoute = ExplicitTransportRouter.select(useLiFi, selectedSatellitePeer != null, selectedOnion != null)
         if (useLiFi != lifiService.get().isLinkActive.value ||
-            (if (useLiFi) 1 else 0) + (if (selectedSatellitePeer != null) 1 else 0) + (if (selectedOnion != null) 1 else 0) > 1) {
+            selectedRoute == ExplicitTransportRouter.Route.CONFLICT) {
             textSlots.release(); onSubmitted?.invoke(false); return
         }
         scope.launch {
@@ -213,11 +216,12 @@ class ShadowMeshService @Inject constructor(
                 if (useLiFi != lifiService.get().isLinkActive.value ||
                     selectedSatellitePeer != starlinkMesh.get().peer.value ||
                     selectedOnion !== torManager.get().route.value) return@launch
-                submitted = when {
-                    useLiFi -> lifiService.get().transmitData(encrypted, secret)
-                    selectedSatellitePeer != null -> starlinkMesh.get().sendViaSatellite(encrypted, selectedSatellitePeer)
-                    selectedOnion != null -> torManager.get().send(encrypted, selectedOnion)
-                    else -> {
+                submitted = when (selectedRoute) {
+                    ExplicitTransportRouter.Route.OPTICAL -> lifiService.get().transmitData(encrypted, secret)
+                    ExplicitTransportRouter.Route.SATELLITE -> selectedSatellitePeer?.let { starlinkMesh.get().sendViaSatellite(encrypted, it) } ?: false
+                    ExplicitTransportRouter.Route.ONION -> selectedOnion?.let { torManager.get().send(encrypted, it) } ?: false
+                    ExplicitTransportRouter.Route.CONFLICT -> false
+                    ExplicitTransportRouter.Route.LOCAL_MESH -> {
                         val writes = p2pEngine.get().broadcastMessageAwait(encrypted)
                         globalKnowledge.logEvent("SYSTEM", "Local socket writes: $writes (not delivery confirmation)", 3)
                         writes > 0
@@ -231,8 +235,8 @@ class ShadowMeshService @Inject constructor(
         }
     }
 
-    fun localMediaAllowed(): Boolean = isGhostModeActive &&
-        !lifiService.get().isLinkActive.value && starlinkMesh.get().peer.value == null && torManager.get().route.value == null
+    fun localMediaAllowed(): Boolean = ExplicitTransportRouter.mediaAllowed(isGhostModeActive,
+        lifiService.get().isLinkActive.value, starlinkMesh.get().peer.value != null, torManager.get().route.value != null)
 
     fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
         if (!localMediaAllowed() || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) return
@@ -305,12 +309,13 @@ class ShadowMeshService @Inject constructor(
 
     fun playLastVoice() = voiceEngine.get().playLastVoice()
 
-    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null) {
-        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); return }
+    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null, onBleReceipt: ((ByteArray?) -> Unit)? = null) {
+        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); onBleReceipt?.invoke(null); return }
         val epoch = sessionEpoch.get()
         scope.launch {
             var accepted = false
             var opticalReceipt: String? = null
+            var bleReceipt: ByteArray? = null
             try {
                 val json = JSONObject(payload)
                 require(json.getString("type") == "vortex-ce-v2")
@@ -351,6 +356,12 @@ class ShadowMeshService @Inject constructor(
                                             finally { root.fill(0) }
                                         }
                                     }
+                                    if (source == MessageSource.BLE && onBleReceipt != null) {
+                                        WireGuard.secret(secret)?.let { root ->
+                                            try { bleReceipt = BleDeliveryReceipt.create(root, payload) }
+                                            finally { root.fill(0) }
+                                        }
+                                    }
                                     sendIncomingNotification(id, parts[2])
                                 }
                             }
@@ -363,7 +374,7 @@ class ShadowMeshService @Inject constructor(
                     break
                 }
             } catch (_: Exception) { Timber.w("VORTEX: rejected packet") }
-            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt) }
+            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt); onBleReceipt?.invoke(bleReceipt) }
         }
     }
 
@@ -445,6 +456,7 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 
 
 

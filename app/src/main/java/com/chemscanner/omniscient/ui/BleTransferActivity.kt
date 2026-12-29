@@ -17,6 +17,7 @@ import com.chemscanner.omniscient.marrow.repository.GlobalKnowledgeRepository
 import com.chemscanner.omniscient.marrow.services.ShadowMeshService
 import com.chemscanner.omniscient.security.WireGuard
 import com.chemscanner.omniscient.transport.BleLinkSession
+import com.chemscanner.omniscient.transport.BleDeliveryReceipt
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,7 +42,7 @@ class BleTransferActivity : ComponentActivity() {
         if (closed || starting || started) return
         started = true; starting = true
         lifecycleScope.launch {
-            try { if (!link.start()) result = "BLE not started; check radio, permission and advertising support" }
+            try { if (!link.start()) { started = false; result = "BLE not started; check radio, permission and advertising support" } }
             finally { starting = false }
         }
     }
@@ -50,10 +51,10 @@ class BleTransferActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         if (!repository.checkInitialLicenseState()) { finish(); return }
-        link = BleLinkSession(this) { envelope ->
+        link = BleLinkSession(this) { envelope, receipt ->
             shadowMesh.decryptAndHandle(envelope, ShadowMeshService.MessageSource.BLE, onResult = { accepted ->
                 runOnUiThread { if (!closed) result = if (accepted) "Verified shared-key chat received" else "Incoming envelope not accepted" }
-            })
+            }, onBleReceipt = receipt)
         }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -72,7 +73,7 @@ class BleTransferActivity : ComponentActivity() {
                     var sending by remember { mutableStateOf(false) }
                     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Bluetooth · direct link", style = MaterialTheme.typography.titleLarge)
-                        Text("Open this screen on both phones. Select a nearby device and use the same chat key. No relay or Internet fallback. GATT acknowledgement is not message delivery.")
+                        Text("Open this screen on both phones. Select a nearby device and use the same chat key. No relay or Internet fallback. A group-key receipt confirms application acceptance, not the individual identity of the receiver.")
                         Text(status)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(enabled = !ready && !started && !starting && !sending && !closed, onClick = {
@@ -105,13 +106,27 @@ class BleTransferActivity : ComponentActivity() {
                                         val unchanged = repository.shadowMeshStatus.value.isDarkRelayActive &&
                                             repository.activeSovereignSecret.value == key &&
                                             (repository.activeGroupId.value ?: "GLOBAL") == target
-                                        val sent = unchanged && envelope != "ERROR_ENCRYPTING" && link.send(peer, envelope)
-                                        result = if (sent) "GATT writes acknowledged; delivery not verified" else "Not submitted; draft retained"
-                                        if (sent) {
+                                        val delivery = if (unchanged && envelope != "ERROR_ENCRYPTING") {
+                                            val root = WireGuard.secret(key)
+                                            if (root == null) BleLinkSession.Delivery.FAILED else {
+                                                val expected = try { BleDeliveryReceipt.create(root, envelope) }
+                                                finally { root.fill(0) }
+                                                try { link.send(peer, envelope, expected) }
+                                                finally { expected.fill(0) }
+                                            }
+                                        } else BleLinkSession.Delivery.FAILED
+                                        result = when (delivery) {
+                                            BleLinkSession.Delivery.CONFIRMED -> "Group-key receipt verified; message accepted"
+                                            BleLinkSession.Delivery.UNCONFIRMED -> "Delivery unknown; message may have arrived. Draft retained; retry may duplicate."
+                                            BleLinkSession.Delivery.FAILED -> "Not submitted; draft retained"
+                                        }
+                                        if (delivery == BleLinkSession.Delivery.CONFIRMED) {
                                             repository.logEvent("MESH_SEND", text, 2, target, shadowMesh.getMyNodeId())
                                             if (draft == text) draft = ""
                                         }
-                                    } finally { sending = false }
+                                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                    catch (_: Exception) { result = "BLE transfer failed or exceeded its limit; draft retained" }
+                                    finally { sending = false }
                                 }
                             }) { Text(if (sending) "Sending…" else "Send via BLE") }
                         if (result.isNotEmpty()) Text(result)
@@ -132,3 +147,4 @@ class BleTransferActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
+

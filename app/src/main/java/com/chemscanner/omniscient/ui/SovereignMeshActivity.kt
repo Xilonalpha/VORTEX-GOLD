@@ -2,6 +2,7 @@ package com.chemscanner.omniscient.ui
 
 import android.Manifest
 import com.chemscanner.omniscient.security.WireGuard
+import com.chemscanner.omniscient.transport.ExplicitTransportRouter
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -222,7 +223,8 @@ fun SovereignMeshScreen(
     var isRecording by remember { mutableStateOf(false) }
     
     val shadowLinkActive by voiceEngine.isShadowLinkActive.collectAsState()
-    val localMediaAllowed = meshStatus.isDarkRelayActive && !isLiFiActive && satellitePeer == null && onionRoute == null
+    val selectedRoute = ExplicitTransportRouter.select(isLiFiActive, satellitePeer != null, onionRoute != null)
+    val localMediaAllowed = ExplicitTransportRouter.mediaAllowed(meshStatus.isDarkRelayActive, isLiFiActive, satellitePeer != null, onionRoute != null)
     var voicePermissionRoute by remember { mutableStateOf<String?>(null) }
     var voicePermissionKey by remember { mutableStateOf<String?>(null) }
     var showPurgeConfirmation by remember { mutableStateOf(false) }
@@ -515,12 +517,13 @@ fun SovereignMeshScreen(
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
                 )
                 
-                Text(when {
-                    isLiFiActive -> "OPTICAL · QR screen-camera"
-                    satellitePeer != null -> "SATELLITE · " + if (isStarlinkActive) "network available" else "network unavailable"
-                    onionRoute != null -> "ONION · configured SOCKS5 route"
-                    else -> "LOCAL · VORTEX P2P"
-                }, color = Color.Cyan, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                Text(when (selectedRoute) {
+                    ExplicitTransportRouter.Route.OPTICAL -> "OPTICAL · QR screen-camera"
+                    ExplicitTransportRouter.Route.SATELLITE -> "SATELLITE · " + if (isStarlinkActive) "network available" else "network unavailable"
+                    ExplicitTransportRouter.Route.ONION -> "ONION · configured SOCKS5 route"
+                    ExplicitTransportRouter.Route.CONFLICT -> "ROUTE CONFLICT · select only one transport"
+                    ExplicitTransportRouter.Route.LOCAL_MESH -> "LOCAL · VORTEX P2P"
+                }, color = if (selectedRoute == ExplicitTransportRouter.Route.CONFLICT) Color.Yellow else Color.Cyan, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 TextButton(onClick = { context.startActivity(Intent(context, BleTransferActivity::class.java)) }) {
                     Text("Bluetooth · direct link")
                 }
@@ -648,6 +651,7 @@ fun SovereignMeshScreen(
                                     }
                                 },
                                 enabled = !submittingText && WireGuard.validSecret(sovereignSecret) && meshStatus.isDarkRelayActive &&
+                                    selectedRoute != ExplicitTransportRouter.Route.CONFLICT &&
                                     (!isLiFiActive || opticalOutgoing == null) && (satellitePeer == null || isStarlinkActive)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (WireGuard.validSecret(sovereignSecret)) Color.Cyan else Color.Gray)
@@ -807,6 +811,7 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
 
 
 

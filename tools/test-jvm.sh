@@ -20,3 +20,6 @@ java -cp "$tmp" OnionSocksTests
 
 "${compiler[@]}" -source 17 -target 17 -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/GattFragmentCodec.java tools/GattFragmentTests.java
 java -cp "$tmp" com.chemscanner.omniscient.transport.GattFragmentTests
+
+"${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/{BleDeliveryReceipt,ExplicitTransportRouter}.java tools/BleReceiptTests.java
+java -cp "$tmp" com.chemscanner.omniscient.transport.BleReceiptTests
