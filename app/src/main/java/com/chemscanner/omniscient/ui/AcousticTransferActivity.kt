@@ -32,7 +32,7 @@ import javax.inject.Inject
 class AcousticTransferActivity:ComponentActivity(){
     @Inject lateinit var shadowMesh:ShadowMeshService
     @Inject lateinit var repository:GlobalKnowledgeRepository
-    private val link=AcousticLinkSession()
+    private val link by lazy { AcousticLinkSession(this) }
     private var job:Job?=null
     private var busy by mutableStateOf(false)
     private var result by mutableStateOf("")
@@ -137,7 +137,7 @@ class AcousticTransferActivity:ComponentActivity(){
                     LaunchedEffect(state.isDarkRelayActive,currentSecret,currentGroup){if(!current()){link.stop();job?.cancel();finish()}}
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                         Text("Acoustic · audible modem",style=MaterialTheme.typography.titleLarge)
-                        Text("Experimental direct audio, 1,200 raw bits/s. No Internet fallback. Same chat key on both phones. Keep volume low, away from ears; sound is audible. A long message may take up to 118 seconds.")
+                        Text("Experimental direct audio, 1,200 raw bits/s. Built-in speaker and microphone only. No Internet fallback. Same chat key on both phones. Keep volume low, away from ears; sound is audible. A long message may take up to 118 seconds.")
                         Text("Receiver: tap Listen. Sender: enter text and send. Then sender listens and receiver transmits receipt. No automatic replay.")
                         OutlinedTextField(draft,{if(it.length<=2048)draft=it},enabled=!busy&&pending==null,label={Text("Message")},modifier=Modifier.fillMaxWidth(),maxLines=4)
                         Button(modifier=Modifier.fillMaxWidth(),enabled=!busy&&pending==null&&draft.isNotBlank(),onClick={sendData()}){Text("Send encrypted audio")}
