@@ -35,7 +35,7 @@ Toate cele 11 fișiere au fost recuperate în spațiul privat; total 314.398.723
 - 34 căi src/main comune între GOLD și asovergei2; 17 identice byte-cu-byte, 17 diferite. GOLD adaugă TorManager și ExternalBridgeService; versiunea asovergei2 are SovereignLensService (stub) și Gradle recuperabil.
 - cele două Phantom Relay Rust sunt identice SHA-256 `ff43e23d05e7a574353a97af118303e938fd6ee733842240a297d04c1e0bce29`. F2 diferă de F și conține un proiect Flutter, nu o bază Kotlin superioară.
 
-Matricea nominală pentru 35 funcții, toate cele 11 fișiere, plus metode DEX și dimensiuni: [ULTIMATE_MATRIX.md](ULTIMATE_MATRIX.md). Aceasta este inventar, nu audit semantic complet.
+Matricea nominală pentru 34 funcții, toate cele 11 fișiere, plus metode DEX și dimensiuni: [ULTIMATE_MATRIX.md](ULTIMATE_MATRIX.md). Aceasta este inventar, nu audit semantic complet.
 
 ## Decizii de selecție și constatări concrete
 

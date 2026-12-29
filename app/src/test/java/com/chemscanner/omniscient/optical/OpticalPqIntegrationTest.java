@@ -17,6 +17,10 @@ import static org.junit.Assert.*;
 
 public class OpticalPqIntegrationTest {
     @Test public void actualPqEnvelopeThroughQrImages() throws Exception {
+        for (int i = 0; i < 4; i++) roundTrip();
+    }
+
+    private void roundTrip() throws Exception {
         SecureRandom rng = new SecureRandom();
         var identity = PqEnvelope.newIdentity(rng);
         byte[] key = WireGuard.secret(WireGuard.randomSecret());
@@ -37,7 +41,7 @@ public class OpticalPqIntegrationTest {
             int w = matrix.getWidth(), h = matrix.getHeight();
             int[] pixels = new int[w * h];
             for (int y=0;y<h;y++) for (int x=0;x<w;x++) pixels[y*w+x] = matrix.get(x,y) ? 0xff000000 : 0xffffffff;
-            String decoded = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(w,h,pixels)))).getText();
+            String decoded = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(w,h,pixels))), Map.of(DecodeHintType.TRY_HARDER, Boolean.TRUE)).getText();
             assertEquals(page, decoded);
             String next = receiver.accept(decoded, 1);
             if (next != null) completed = next;
@@ -50,3 +54,4 @@ public class OpticalPqIntegrationTest {
         assertArrayEquals(plain, PqEnvelope.verify(reconstructed, now).open(key));
     }
 }
+

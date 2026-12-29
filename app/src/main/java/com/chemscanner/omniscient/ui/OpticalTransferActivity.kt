@@ -21,6 +21,7 @@ import com.chemscanner.omniscient.optical.OpticalFrames
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.ResultPoint
 import com.google.zxing.EncodeHintType
+import com.google.zxing.DecodeHintType
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.journeyapps.barcodescanner.BarcodeCallback
 import com.journeyapps.barcodescanner.BarcodeEncoder
@@ -120,7 +121,7 @@ class OpticalTransferActivity : ComponentActivity() {
             }
             status.text = if (scanReceipt) "Scan shared-key receipt" else "Scan VORTEX optical pages (0 received)"
             scanner = DecoratedBarcodeView(this).apply {
-                barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
+                barcodeView.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE), mapOf(DecodeHintType.TRY_HARDER to true), null, 0)
                 setStatusText("Point camera toward the other phone")
                 decodeContinuous(object : BarcodeCallback {
                     override fun barcodeResult(result: BarcodeResult) {
@@ -202,4 +203,5 @@ class OpticalTransferActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
+
 
