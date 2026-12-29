@@ -1,6 +1,7 @@
 package com.chemscanner.omniscient.ui
 
 import android.app.AlertDialog
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.*
@@ -93,6 +94,9 @@ class ContactTrustActivity : ComponentActivity() {
         line("Pinned contacts: ${trust.contacts().size}")
         for ((id, fp) in trust.contacts()) {
             line("$id\n${fp.chunked(8).joinToString(" ")}")
+            action("Private LAN chat · ${id.take(10)}") {
+                startActivity(Intent(this, PrivateChatActivity::class.java).putExtra("peer", id))
+            }
             action("Remove pin · ${id.take(10)}") {
                 AlertDialog.Builder(this).setTitle("Remove verified contact?")
                     .setMessage("In compatibility mode, this key can still send as an unknown peer. In verified-only mode, it will be rejected.")
@@ -116,3 +120,4 @@ class ContactTrustActivity : ComponentActivity() {
             .setPositiveButton("I compared and verified") { _, _ -> change { mesh.pinContact(card) } }.show()
     }
 }
+

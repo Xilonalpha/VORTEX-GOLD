@@ -15,6 +15,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import java.security.MessageDigest
 import com.chemscanner.omniscient.security.WireGuard
+import com.chemscanner.omniscient.security.PrivateLanAddress
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicLong
 import android.os.SystemClock
@@ -30,7 +31,8 @@ import java.io.DataOutputStream
 class SovereignP2PEngine @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val globalKnowledge: GlobalKnowledgeRepository,
-    private val shadowMesh: Lazy<ShadowMeshService>
+    private val shadowMesh: Lazy<ShadowMeshService>,
+    private val privateChat: Lazy<PrivateChatController>
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     
@@ -162,6 +164,11 @@ class SovereignP2PEngine @Inject constructor(
                 socket.use { s ->
                     val input = DataInputStream(s.getInputStream())
                     val type = input.readUTF()
+                    if (type == "PRIVATE_SESSION_V1") {
+                        if (running(epoch) && PrivateLanAddress.allowed(s.inetAddress))
+                            privateChat.get().acceptIncoming(s, input)
+                        return@use
+                    }
                     if (type !in setOf("IDENTITY_SYNC", "MESH_MSG")) return@use
                     val payloadBytes = WireGuard.readField(input, 1, WireGuard.MAX_FRAME)
                     if (!running(epoch)) return@use
@@ -232,6 +239,29 @@ class SovereignP2PEngine @Inject constructor(
         finally { activeSockets.remove(socket); runCatching { socket.close() } }
     }
 
+    /** New explicit LAN-only duplex route; never broadcast or fall back to group encryption. */
+    suspend fun privateConnect(ip: String, socket: Socket,
+                               exchange: (Socket, DataInputStream, DataOutputStream) -> Unit) = withContext(Dispatchers.IO) {
+        val address = PrivateLanAddress.parse(ip)
+        val epoch = generation.get()
+        synchronized(this@SovereignP2PEngine) {
+            check(running(epoch) && !socket.isClosed)
+            activeSockets.add(socket)
+        }
+        try {
+            socket.use { s ->
+                s.connect(InetSocketAddress(address, VORTEX_TCP_PORT), 4000)
+                check(running(epoch))
+                s.soTimeout = 15000
+                val output = DataOutputStream(s.getOutputStream())
+                output.writeUTF("PRIVATE_SESSION_V1")
+                output.flush()
+                exchange(s, DataInputStream(s.getInputStream()), output)
+            }
+        } finally { activeSockets.remove(socket); runCatching { socket.close() } }
+        Unit
+    }
+
     // Backpressure for attachments; evaluate socket writes before next fragment.
     suspend fun broadcastMessageAwait(payload: String): Int = withContext(Dispatchers.IO) {
         val epoch = generation.get()
@@ -299,3 +329,4 @@ class SovereignP2PEngine @Inject constructor(
         messageHistory.clear()
     }
 }
+

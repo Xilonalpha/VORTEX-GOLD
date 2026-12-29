@@ -22,6 +22,9 @@ import com.chemscanner.omniscient.security.PqEnvelope
 import com.chemscanner.omniscient.security.ChunkAssembler
 import com.chemscanner.omniscient.security.SecretStore
 import com.chemscanner.omniscient.security.ContactTrust
+import com.chemscanner.omniscient.security.PrivateSession
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import com.chemscanner.omniscient.transport.BleDeliveryReceipt
 import com.chemscanner.omniscient.transport.WifiDirectWire
 import com.chemscanner.omniscient.transport.AcousticFrames
@@ -177,6 +180,22 @@ class ShadowMeshService @Inject constructor(
         SecretStore(context).put("contact_trust_v1", next.encode())
         next
     }
+    // The private route always requires a full pin, independent of CE compatibility mode.
+    fun privatePeerFingerprint(id: String): String? =
+        if (isGhostModeActive) synchronized(trustLock) { readTrust().contacts()[id] } else null
+
+    fun establishPrivateSession(client: Boolean, id: String, fingerprint: String,
+                                input: DataInputStream, output: DataOutputStream): PrivateSession {
+        check(privatePeerFingerprint(id) == fingerprint)
+        val pk = checkNotNull(myDilithiumPublicKey)
+        val sk = checkNotNull(myDilithiumPrivateKey)
+        val established = PrivateSession.handshake(client, input, output, pk, sk, fingerprint, random)
+        try {
+            check(privatePeerFingerprint(id) == fingerprint)
+            return established
+        } catch (e: Exception) { established.close(); throw e }
+    }
+
     private fun acceptsContact(id: String, pk: ByteArray): Boolean = synchronized(trustLock) {
         readTrust().allows(id, pk)
     }
@@ -504,6 +523,7 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 
 
 
