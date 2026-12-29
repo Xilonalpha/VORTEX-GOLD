@@ -1,0 +1,6 @@
+# AI handoff — 2026-12-29
+Read ../AGENTS.md first. Owner wants best implementations from all original variants, not incremental CE simplification.
+Baseline CE 1.0.5: 59a03139938d0b332ab094aa5cb98abb9e6fb695; build https://github.com/Xilonalpha/VORTEX-GOLD/actions/runs/52483976874 ; APK artifact 18128578793. Prior reported 294 JVM checks, PQ/QR test, lint 0 errors/51 warnings. Current Gradle file independently reread: versionCode 105, minSdk26, target/compile35, Java17, Compose, BC1.80, Firebase database dependency (necessity not established).
+Documentation mandate commit b1958dff8905aae59d884da776d26ecfd6b9c763. No application code changed in this handoff. Original archive contents have not been reread in this turn. No Ultimate branch created yet.
+Next model: recover all original inputs from user library; hash, compare and build feature provenance matrix. Create separate ultimate-integration branch after baseline verification. Execute implementation in large cumulative batches. Preserve main, original files and previous validated functionality. Do not equate disabled feature with repaired feature. See AGENTS.md for limitations and acceptance criteria.
+After each batch append evidence, commit SHA, CI results, changes/deletions, outstanding physical tests and exact next action. No other repos, no publication of private inputs or releases.
