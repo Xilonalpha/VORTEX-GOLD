@@ -9,6 +9,7 @@ import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.Build
 import android.os.Looper
+import android.os.Handler
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,6 +95,7 @@ class WifiDirectLinkSession(context: Context, root: ByteArray,
                 _status.value="Existing Wi-Fi Direct group: disconnect it first"
                 return@withContext false
             }
+            if(!active.get())return@withContext false
             ContextCompat.registerReceiver(app,receiver,IntentFilter().apply {
                 addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
                 addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
@@ -106,8 +108,8 @@ class WifiDirectLinkSession(context: Context, root: ByteArray,
                     _peers.value=found.keys.sorted()
                 }
             },{_,_,_->})
-            if(!action{m.addLocalService(ch,WifiP2pDnsSdServiceInfo.newInstance("VORTEX-GOLD",SERVICE,emptyMap<String,String>()),it)})return@withContext false
-            if(!action{m.addServiceRequest(ch,WifiP2pDnsSdServiceRequest.newInstance(SERVICE),it)})return@withContext false
+            if(!action{m.addLocalService(ch,WifiP2pDnsSdServiceInfo.newInstance("VORTEX-GOLD",SERVICE,emptyMap<String,String>()),it)} || !active.get())return@withContext false
+            if(!action{m.addServiceRequest(ch,WifiP2pDnsSdServiceRequest.newInstance(SERVICE),it)} || !active.get())return@withContext false
             if(!action{m.discoverServices(ch,it)})return@withContext false
             success=active.get()
             _status.value="Discovering VORTEX peers; select one or accept Android connection prompt"
@@ -156,6 +158,7 @@ class WifiDirectLinkSession(context: Context, root: ByteArray,
             val s=if(info.isGroupOwner) {
                 // A server is bound only to the OS-reported P2P group address.
                 val srv=ServerSocket();listener=srv
+                if(!active.get()){srv.close();throw IOException("P2P session stopped")}
                 srv.reuseAddress=true;srv.bind(InetSocketAddress(local.address,WifiDirectWire.PORT),1)
                 srv.soTimeout=25_000
                 _status.value="Group owner; waiting for selected/OS-approved peer"
@@ -169,6 +172,7 @@ class WifiDirectLinkSession(context: Context, root: ByteArray,
                 repeat(6) {
                     if(connected==null && active.get()) {
                         val candidate=Socket();socket=candidate
+                        if(!active.get()){candidate.close();throw IOException("P2P session stopped")}
                         try {
                             candidate.bind(InetSocketAddress(local.address,0))
                             candidate.connect(InetSocketAddress(owner,WifiDirectWire.PORT),2500)
@@ -183,6 +187,7 @@ class WifiDirectLinkSession(context: Context, root: ByteArray,
             val input=DataInputStream(BufferedInputStream(s.getInputStream()))
             val out=DataOutputStream(BufferedOutputStream(s.getOutputStream()))
             WifiDirectWire.handshake(input,out,key,info.isGroupOwner,SecureRandom())
+            if(!active.get() || socket!==s)throw IOException("P2P session stopped")
             ownsGroup=true
             s.soTimeout=60_000
             output=out;_ready.value=true;_status.value="P2P group key verified; duplex chat ready"
@@ -234,9 +239,21 @@ class WifiDirectLinkSession(context: Context, root: ByteArray,
             runCatching{manager?.clearLocalServices(ch,null)}
             runCatching{manager?.clearServiceRequests(ch,null)}
             if(selected!=null)runCatching{manager?.cancelConnect(ch,null)}
-            if(ownsGroup)runCatching{manager?.removeGroup(ch,null)}
-            if(Build.VERSION.SDK_INT>=27)runCatching{ch.close()}
+            val channelClosed=AtomicBoolean(false)
+            fun closeChannel(){
+                if(Build.VERSION.SDK_INT>=27 && channelClosed.compareAndSet(false,true))runCatching{ch.close()}
+            }
+            if(ownsGroup && manager!=null){
+                try{
+                    manager.removeGroup(ch,object:WifiP2pManager.ActionListener{
+                        override fun onSuccess(){closeChannel()}
+                        override fun onFailure(reason:Int){closeChannel()}
+                    })
+                    Handler(Looper.getMainLooper()).postDelayed({closeChannel()},2500)
+                }catch(_:Exception){closeChannel()}
+            } else closeChannel()
         }
         key.fill(0);found.clear();_peers.value=emptyList();_status.value="Stopped"
     }
 }
+

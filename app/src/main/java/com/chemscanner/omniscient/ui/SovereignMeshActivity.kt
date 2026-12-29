@@ -530,6 +530,12 @@ fun SovereignMeshScreen(
                 TextButton(onClick = { context.startActivity(Intent(context, WifiDirectActivity::class.java)) }) {
                     Text("Wi-Fi Direct · P2P group")
                 }
+                TextButton(onClick = { context.startActivity(Intent(context, AcousticTransferActivity::class.java)) }) {
+                    Text("Acoustic · audible modem")
+                }
+                TextButton(onClick = { context.startActivity(Intent(context, TorchProbeActivity::class.java)) }) {
+                    Text("Torch · hardware probe")
+                }
                 if (platformVpnConnected) Text("VPN · Android reports IKEv2 connected", color = Color.Green, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 Text("ALPHA · Shared-key chat, not audited end-to-end privacy", color = Color.Yellow,
                     fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
@@ -814,6 +820,7 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
         }
     }
 }
+
 
 
 

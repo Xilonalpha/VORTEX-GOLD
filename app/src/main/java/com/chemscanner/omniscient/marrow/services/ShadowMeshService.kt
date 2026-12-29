@@ -23,6 +23,7 @@ import com.chemscanner.omniscient.security.ChunkAssembler
 import com.chemscanner.omniscient.security.SecretStore
 import com.chemscanner.omniscient.transport.BleDeliveryReceipt
 import com.chemscanner.omniscient.transport.WifiDirectWire
+import com.chemscanner.omniscient.transport.AcousticFrames
 import com.chemscanner.omniscient.transport.ExplicitTransportRouter
 import android.os.SystemClock
 import java.util.concurrent.Semaphore
@@ -92,7 +93,7 @@ class ShadowMeshService @Inject constructor(
         private const val CHUNK_SIZE = 1024
     }
 
-    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL, BLE, WIFI_DIRECT }
+    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL, BLE, WIFI_DIRECT, ACOUSTIC }
 
     init {
         try { loadIdentity() } catch (_: Exception) {
@@ -310,19 +311,21 @@ class ShadowMeshService @Inject constructor(
 
     fun playLastVoice() = voiceEngine.get().playLastVoice()
 
-    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null, onBleReceipt: ((ByteArray?) -> Unit)? = null, onDirectReceipt: ((ByteArray?) -> Unit)? = null, directSecret: String? = null, directRoute: String? = null) {
-        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); onBleReceipt?.invoke(null); onDirectReceipt?.invoke(null); return }
+    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null, onBleReceipt: ((ByteArray?) -> Unit)? = null, onDirectReceipt: ((ByteArray?) -> Unit)? = null, directSecret: String? = null, directRoute: String? = null, onAcousticReceipt: ((ByteArray?) -> Unit)? = null) {
+        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); onBleReceipt?.invoke(null); onDirectReceipt?.invoke(null); onAcousticReceipt?.invoke(null); return }
         val epoch = sessionEpoch.get()
         scope.launch {
             var accepted = false
             var opticalReceipt: String? = null
             var bleReceipt: ByteArray? = null
             var directReceipt: ByteArray? = null
+            var acousticReceipt: ByteArray? = null
             try {
                 val json = JSONObject(payload)
                 require(json.getString("type") == "vortex-ce-v2")
                 val raw = Base64.decode(json.getString("payload"), Base64.NO_WRAP)
                 require(raw.size <= WireGuard.MAX_FRAME)
+                if (source == MessageSource.ACOUSTIC) require(raw.size <= AcousticFrames.MAX_DATA)
                 val now = System.currentTimeMillis()
                 val packet = PqEnvelope.verify(raw, now)
                 val id = packet.nodeId
@@ -332,15 +335,15 @@ class ShadowMeshService @Inject constructor(
                 val secrets = linkedSetOf(globalKnowledge.activeSovereignSecret.value, globalKnowledge.masterSovereignSecret.value)
                 secrets.addAll(globalKnowledge.sovereignGroups.value.map { it.sharedSecret }.take(16))
                 for (secret in secrets) {
-                    if (source == MessageSource.WIFI_DIRECT && secret != directSecret) continue
+                    if ((source == MessageSource.WIFI_DIRECT || source == MessageSource.ACOUSTIC) && secret != directSecret) continue
                     val root = WireGuard.secret(secret) ?: continue
                     val plain = try {
                         runCatching { String(packet.open(root), Charsets.UTF_8) }.getOrNull()
                     } finally { root.fill(0) }
                     if (plain == null) continue
                     if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                    if ((source == MessageSource.BLE || source == MessageSource.WIFI_DIRECT) && !plain.startsWith("G_MSG|")) return@launch
-                    if (source == MessageSource.WIFI_DIRECT && plain.split("|", limit = 3).getOrNull(1) != directRoute) return@launch
+                    if ((source == MessageSource.BLE || source == MessageSource.WIFI_DIRECT || source == MessageSource.ACOUSTIC) && !plain.startsWith("G_MSG|")) return@launch
+                    if ((source == MessageSource.WIFI_DIRECT || source == MessageSource.ACOUSTIC) && plain.split("|", limit = 3).getOrNull(1) != directRoute) return@launch
                     if (!replay.accept(hashPayload(Base64.encodeToString(packet.signedBytes(), Base64.NO_WRAP)), now)) return@launch
                     if (peerPublicKeys.size >= 128 && !peerPublicKeys.containsKey(id)) return@launch
                     peerPublicKeys[id] = pub
@@ -372,6 +375,12 @@ class ShadowMeshService @Inject constructor(
                                             finally { root.fill(0) }
                                         }
                                     }
+                                    if (source == MessageSource.ACOUSTIC && onAcousticReceipt != null) {
+                                        WireGuard.secret(secret)?.let { root ->
+                                            try { acousticReceipt = AcousticFrames.receipt(root, raw) }
+                                            finally { root.fill(0) }
+                                        }
+                                    }
                                     sendIncomingNotification(id, parts[2])
                                 }
                             }
@@ -384,7 +393,7 @@ class ShadowMeshService @Inject constructor(
                     break
                 }
             } catch (_: Exception) { Timber.w("VORTEX: rejected packet") }
-            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt); onBleReceipt?.invoke(bleReceipt); onDirectReceipt?.invoke(directReceipt) }
+            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt); onBleReceipt?.invoke(bleReceipt); onDirectReceipt?.invoke(directReceipt); onAcousticReceipt?.invoke(acousticReceipt) }
         }
     }
 
@@ -466,6 +475,7 @@ class ShadowMeshService @Inject constructor(
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
 }
+
 
 
 

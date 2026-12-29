@@ -25,3 +25,8 @@ java -cp "$tmp" com.chemscanner.omniscient.transport.GattFragmentTests
 java -cp "$tmp" com.chemscanner.omniscient.transport.BleReceiptTests
 "${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/WifiDirectWire.java tools/WifiDirectWireTests.java
 java -cp "$tmp" com.chemscanner.omniscient.transport.WifiDirectWireTests
+
+"${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/transport/{AcousticFrames,AcousticModem}.java tools/AcousticModemTests.java
+java -cp "$tmp" com.chemscanner.omniscient.transport.AcousticModemTests
+"${compiler[@]}" -source 17 -target 17 -cp "$tmp" -d "$tmp" app/src/main/java/com/chemscanner/omniscient/optical/TorchProbe.java tools/TorchProbeTests.java
+java -cp "$tmp" com.chemscanner.omniscient.optical.TorchProbeTests

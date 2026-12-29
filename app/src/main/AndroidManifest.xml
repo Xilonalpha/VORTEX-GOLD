@@ -60,6 +60,10 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".ui.TorchProbeActivity" android:exported="false" />
+
+        <activity android:name=".ui.AcousticTransferActivity" android:exported="false" />
+
         <activity android:name=".ui.WifiDirectActivity" android:exported="false" />
 
         <activity android:name=".ui.BleTransferActivity" android:exported="false" />
@@ -106,6 +110,7 @@
     </application>
 
 </manifest>
+
 
 
 
