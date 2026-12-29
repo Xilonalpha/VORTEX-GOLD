@@ -40,7 +40,9 @@ class LiFiService @Inject constructor(
 
     private var lastLux = 0f
     private val bitBuffer = StringBuilder()
-    private var isTransmitting = false
+    private var transmissionJob: Job? = null
+    private val torchLock = Any()
+    private val MAX_OPTICAL_PAYLOAD = 128
     
     private var lastBitSampleTime = 0L
     private val BIT_INTERVAL_MS = 60L 
@@ -63,13 +65,15 @@ class LiFiService @Inject constructor(
         }
     }
 
+    @Synchronized
     fun toggleOpticalLink(active: Boolean) {
-        _isLinkActive.value = active
+        synchronized(torchLock) { _isLinkActive.value = active }
         if (active) {
             // Doar aici activăm ascultarea senzorului
             sensorManager?.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_FASTEST)
             globalKnowledge.logEvent("LIFI", "Link optic ACTIVAT manual. Senzor activ.", 5)
         } else {
+            transmissionJob?.cancel()
             // Oprim tot
             sensorManager?.unregisterListener(this)
             setFlash(false)
@@ -77,12 +81,16 @@ class LiFiService @Inject constructor(
         }
     }
 
+    @Synchronized
     fun transmitData(payload: String) {
         // Dacă linkul nu este activ manual, NU trimitem nimic fotonic
-        if (cameraId == null || isTransmitting || !_isLinkActive.value) return
+        if (cameraId == null || transmissionJob?.isCompleted == false || !_isLinkActive.value) return
+        if (payload.length > MAX_OPTICAL_PAYLOAD || payload.any { it.code > 127 }) {
+            globalKnowledge.logEvent("LIFI", "Optical frame too large or unsupported; transmission skipped.", 2)
+            return
+        }
         
-        scope.launch {
-            isTransmitting = true
+        transmissionJob = scope.launch {
             try {
                 // Sync Handshake (Scurt)
                 repeat(2) { setFlash(true); delay(100); setFlash(false); delay(100) }
@@ -92,23 +100,28 @@ class LiFiService @Inject constructor(
                 fullPayload.forEach { char ->
                     val binary = Integer.toBinaryString(char.code).padStart(8, '0')
                     binary.forEach { bit ->
+                        ensureActive()
                         setFlash(bit == '1')
                         delay(BIT_INTERVAL_MS)
                     }
                 }
                 globalKnowledge.logEvent("LIFI", "Date transmise optic.", 4)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) { 
                 Timber.e(e, "LiFi Transmission Fault")
             } 
             finally { 
-                isTransmitting = false
                 setFlash(false)
             }
         }
     }
 
     private fun setFlash(on: Boolean) {
-        try { cameraId?.let { cameraManager?.setTorchMode(it, on) } } catch (e: Exception) {}
+        synchronized(torchLock) {
+            if (on && !_isLinkActive.value) return
+            try { cameraId?.let { cameraManager?.setTorchMode(it, on) } } catch (e: Exception) { Timber.w(e, "Optical torch operation failed") }
+        }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
