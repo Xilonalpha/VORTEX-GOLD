@@ -1,104 +1,36 @@
 package com.chemscanner.omniscient.marrow.services
 
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import androidx.core.content.ContextCompat
 import com.chemscanner.omniscient.marrow.repository.GlobalKnowledgeRepository
+import com.chemscanner.omniscient.security.Socks5Probe
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
-import timber.log.Timber
+import kotlinx.coroutines.flow.asStateFlow
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/**
- * SOVEREIGN TOR MANAGER v1.1.
- * AUTHORITY: ARCHITECT XILON.
- * MISSION: Manage Tor connectivity via Guardian Project Service.
- * Fixed "Unresolved reference" by using standard Service Intent architecture.
- */
+/** Original external Tor integration, now probes actual local SOCKS5 negotiation.
+ * Does not start/stop another app or claim an onion circuit from a status broadcast. */
 @Singleton
-class TorManager @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val globalKnowledge: GlobalKnowledgeRepository
-) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    
-    private val _isTorReady = MutableStateFlow(false)
-    val isTorReady: StateFlow<Boolean> = _isTorReady
-
-    // Actiuni standard din TorService (Guardian Project)
-    private val ACTION_STATUS = "org.torproject.android.intent.action.STATUS"
-    private val EXTRA_STATUS = "org.torproject.android.intent.extra.STATUS"
-    private val EXTRA_PROGRESS = "org.torproject.android.intent.extra.PROGRESS"
-
-    private val torStatusReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_STATUS) {
-                val status = intent.getStringExtra(EXTRA_STATUS)
-                val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
-                
-                // External status broadcasts are not authenticated. Do not treat them as
-                // proof that an application socket is actually using a Tor circuit.
-                globalKnowledge.logEvent("TOR_CORE", "External Tor status received (unverified): " +
-                    if (status == "ON" || progress == 100) "reported ready" else "not ready", 2)
-
-            }
+class TorManager @Inject constructor(@ApplicationContext private val context:Context,
+    private val globalKnowledge:GlobalKnowledgeRepository){
+    private val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    private val _isTorReady=MutableStateFlow(false)
+    val isTorReady=_isTorReady.asStateFlow()
+    private val _detail=MutableStateFlow("Tor route not configured")
+    val detail=_detail.asStateFlow()
+    private var probe:Job?=null
+    fun startTor(){
+        probe?.cancel();_isTorReady.value=false
+        probe=scope.launch{
+            _detail.value="Checking local SOCKS5 proxy"
+            val port=listOf(9050,9150).firstOrNull{Socks5Probe.probe(it,1000)}
+            _detail.value=if(port==null)"No local SOCKS5 proxy; optional Tor unavailable" else
+                "Local SOCKS5 responds on $port; Tor circuit/recipient not verified"
+            globalKnowledge.logEvent("TOR_CORE",_detail.value,2)
+            // Do not mark the Tor route active without an actual verified onion destination.
         }
     }
-
-    fun startTor() {
-        if (_isTorReady.value) return
-
-        scope.launch {
-            try {
-                globalKnowledge.logEvent("TOR_CORE", "Initializing Sovereign Onion Core...", 4)
-                
-                // Inregistram receiver-ul pentru a monitoriza statusul
-                val filter = IntentFilter(ACTION_STATUS)
-                ContextCompat.registerReceiver(context, torStatusReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-
-                // Pornim serviciul Tor prin Intent (specific pentru info.guardianproject:tor-android)
-                // Nota: In mod normal, Orbot sau un serviciu local proceseaza acest Intent
-                val torIntent = Intent()
-                torIntent.setPackage("org.torproject.android") // Target Orbot daca e instalat
-                torIntent.action = "org.torproject.android.intent.action.START"
-                
-                try {
-                    context.startService(torIntent)
-                } catch (e: Exception) {
-                    // Fallback daca nu exista un serviciu extern (incercam pornirea serviciului intern daca exista)
-                    globalKnowledge.logEvent("TOR_WARN", "External Tor service not found, attempting internal...", 2)
-                    // Daca ai TorService definit in manifest, il putem porni direct
-                    val internalIntent = Intent(context, SovereignChatService::class.java) // Placeholder
-                    // In mod ideal, aici ar trebui sa fie TorService.class din lib, dar daca referinta e lipsa,
-                    // ramane pe logica de Intent broadcast.
-                }
-
-            } catch (e: Exception) {
-                globalKnowledge.logEvent("TOR_ERROR", "Critical failure in Onion Core: ${e.message}", 1)
-                Timber.e(e)
-            }
-        }
-    }
-
-    fun stopTor() {
-        try {
-            context.unregisterReceiver(torStatusReceiver)
-        } catch (e: Exception) {}
-
-        val stopIntent = Intent()
-        stopIntent.setPackage("org.torproject.android")
-        stopIntent.action = "org.torproject.android.intent.action.STOP"
-        context.sendBroadcast(stopIntent)
-
-        _isTorReady.value = false
-        globalKnowledge.logEvent("TOR_CORE", "Onion Network Offline.", 3)
-    }
+    fun stopTor(){probe?.cancel();_isTorReady.value=false;_detail.value="Tor route not configured"}
 }

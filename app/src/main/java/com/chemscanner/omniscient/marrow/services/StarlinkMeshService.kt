@@ -90,7 +90,7 @@ class StarlinkMeshService @Inject constructor(
                 satNetwork.bindSocket(socket)
                 socket.joinGroup(group)
                 socket.use {
-                val buffer = ByteArray(16384)
+                val buffer = ByteArray(65507)
                 while (isActive) {
                     val packet = DatagramPacket(buffer, buffer.size)
                     try { socket.receive(packet) } catch (_: java.net.SocketTimeoutException) { continue }
@@ -121,11 +121,13 @@ class StarlinkMeshService @Inject constructor(
             try {
                 // No terrestrial MQTT fallback for satellite-only operation.
                 withContext(Dispatchers.IO) {
-                    val socket = DatagramSocket()
-                    satNetwork.bindSocket(socket)
-                    val group = InetAddress.getByName(ORBITAL_MULTICAST_GROUP)
-                    socket.send(DatagramPacket(payload.toByteArray(), payload.length, group, SATELLITE_MESH_PORT))
-                    socket.close()
+                    val bytes=payload.toByteArray(Charsets.UTF_8)
+                    require(bytes.size<=65507)
+                    DatagramSocket().use{socket->
+                        satNetwork.bindSocket(socket)
+                        val group = InetAddress.getByName(ORBITAL_MULTICAST_GROUP)
+                        socket.send(DatagramPacket(bytes, bytes.size, group, SATELLITE_MESH_PORT))
+                    }
                 }
                 globalKnowledge.logEvent("ORBITAL_TX", "Satellite datagram submitted; receipt unknown (P:$priority)", 5)
             } catch (e: Exception) { Timber.e(e) }

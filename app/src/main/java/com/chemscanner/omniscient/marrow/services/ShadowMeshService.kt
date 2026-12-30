@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import com.chemscanner.omniscient.security.WireGuard
+import com.chemscanner.omniscient.security.IndividualRatchet
 import com.chemscanner.omniscient.security.OriginalOmegaCodec
 import com.chemscanner.omniscient.security.NearbyFrames
 import com.chemscanner.omniscient.security.NearbyReceipt
@@ -64,7 +65,8 @@ class ShadowMeshService @Inject constructor(
     private val heliosSync: Lazy<HeliosSyncService>,
     private val iotBridge: Lazy<QuantumIotBridge>,
     private val p2pEngine: Lazy<SovereignP2PEngine>,
-    private val voiceEngine: Lazy<SovereignVoiceEngine>
+    private val voiceEngine: Lazy<SovereignVoiceEngine>,
+    private val calls: Lazy<DirectCallService>
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -89,6 +91,7 @@ class ShadowMeshService @Inject constructor(
         catch(_:Exception){null}
     }
     private val nearbySendLock = kotlinx.coroutines.sync.Mutex()
+    private val liveVoicePending = java.util.concurrent.atomic.AtomicInteger(0)
 
 
     private lateinit var myNodeId: String
@@ -99,6 +102,55 @@ class ShadowMeshService @Inject constructor(
     private var myDilithiumPrivateKey: DilithiumPrivateKeyParameters? = null
     private var myDilithiumPublicKey: DilithiumPublicKeyParameters? = null
     private val peerPublicKeys = ConcurrentHashMap<String, DilithiumPublicKeyParameters>()
+    private data class IndividualPeer(val publicKey:ByteArray,val sender:IndividualRatchet.Sender)
+    private val individualPeers=ConcurrentHashMap<String,IndividualPeer>()
+    private val individualLock=Any()
+    private var individualKey:org.bouncycastle.crypto.AsymmetricCipherKeyPair?=null
+    private var individualReceiver:IndividualRatchet.Receiver?=null
+    private fun ensureIndividualKey():org.bouncycastle.crypto.AsymmetricCipherKeyPair=synchronized(individualLock){
+        individualKey ?: IndividualRatchet.generate().also{
+            individualKey=it;individualReceiver=IndividualRatchet.Receiver(myNodeId,it.getPrivate() as MLKEMPrivateKeyParameters)
+        }
+    }
+    private fun clearIndividual(){synchronized(individualLock){
+        individualPeers.values.forEach{it.sender.clear()};individualPeers.clear()
+        individualReceiver?.clear();individualReceiver=null;individualKey=null
+    }}
+    fun individualAvailable(peer:String)=individualPeers.containsKey(peer)
+    private fun advertiseIndividual(secret:String){
+        if(!isGhostModeActive||nearby.status.value.route!=NearbyRoute.ORIGINAL||secret.length<4||secret!=globalKnowledge.masterSovereignSecret.value)return
+        val pk=(ensureIndividualKey().getPublic() as MLKEMPublicKeyParameters).encoded
+        val enc=encrypt("P6_KEY|"+Base64.encodeToString(pk,Base64.NO_WRAP),secret)
+        if(enc!="ERROR_ENCRYPTING")p2pEngine.get().broadcastMessage(enc)
+    }
+    suspend fun sendIndividualSignal(peer:String,json:String):Boolean=withContext(Dispatchers.IO){
+        try{
+            val secret=globalKnowledge.masterSovereignSecret.value
+            val sender=individualPeers[peer]?.sender ?:return@withContext false
+            if(!isGhostModeActive||nearby.status.value.route!=NearbyRoute.ORIGINAL||secret.length<4||json.length>28000)return@withContext false
+            val buffer=java.io.ByteArrayOutputStream()
+            java.util.zip.GZIPOutputStream(buffer).use{it.write(json.toByteArray(Charsets.UTF_8))}
+            val enc=encrypt("P6_CALL|$peer|"+Base64.encodeToString(sender.seal(buffer.toByteArray()),Base64.NO_WRAP),secret)
+            if(enc=="ERROR_ENCRYPTING")false else {p2pEngine.get().broadcastMessage(enc);true}
+        }catch(_:Exception){false}
+    }
+    fun sendIndividualText(text:String,peer:String,secret:String,done:(Boolean)->Unit){
+        scope.launch {
+            val ok=try{
+                val sender=individualPeers[peer]?.sender
+                if(!isGhostModeActive||nearby.status.value.route!=NearbyRoute.ORIGINAL||secret!=globalKnowledge.masterSovereignSecret.value||sender==null)false
+                else {
+                    val sealed=sender.seal(text.toByteArray(Charsets.UTF_8))
+                    val enc=encrypt("P6_MSG|$peer|"+Base64.encodeToString(sealed,Base64.NO_WRAP),secret)
+                    if(enc=="ERROR_ENCRYPTING")false else {
+                        p2pEngine.get().broadcastMessage(enc)
+                        globalKnowledge.logEvent("MESH_SEND",text,2,peer,myNodeId);true
+                    }
+                }
+            }catch(_:Exception){false}
+            withContext(Dispatchers.Main){done(ok)}
+        }
+    }
 
     private val fileTransferBuffer = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
     private val voiceTransferBuffer = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
@@ -211,6 +263,7 @@ class ShadowMeshService @Inject constructor(
         isGhostModeActive = false
         nearby.stop()
         voiceEngine.get().stopShadowVoiceLink()
+        calls.get().hangup()
         lifiService.get().toggleOpticalLink(false)
         while (true) { val item=incomingQueue.tryReceive().getOrNull() ?: break; item.receipt?.complete(null) }
         synchronized(receiptCache){receiptCache.clear()}
@@ -219,6 +272,7 @@ class ShadowMeshService @Inject constructor(
         p2pEngine.get().stopEngine()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
         peerPublicKeys.clear()
+        clearIndividual()
         authenticatedReplay.clear()
         globalKnowledge.logEvent("SECURITY", "OMEGA Disengaged - RAM Purged", 5)
     }
@@ -234,7 +288,7 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null) {
-        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL || groupId!=null&&!groupId.startsWith("GRP_")) return
         scope.launch {
             if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             delay(random.nextInt(250).toLong())
@@ -293,6 +347,7 @@ class ShadowMeshService @Inject constructor(
         scope.launch {
             val sent = nearbySendLock.withLock {
                 try {
+                    if(groupId!=null&&!groupId.startsWith("GRP_"))return@withLock false
                     if(!reliableSend("G_MSG|${groupId ?: "GLOBAL"}|$text",secret,route))return@withLock false
                     globalKnowledge.logEvent("MESH_SEND", text, 2, groupId ?: "GLOBAL", myNodeId)
                     true
@@ -351,7 +406,7 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
-        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL || groupId!=null&&!groupId.startsWith("GRP_")) return
         scope.launch {
             if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
@@ -377,7 +432,7 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendSovereignVoice(file: File, secret: String, groupId: String?) {
-        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL || groupId!=null&&!groupId.startsWith("GRP_")) return
         scope.launch {
             if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
@@ -400,17 +455,19 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendVoiceStreamChunk(pcmChunk: ByteArray, secret: String, groupId: String?) {
-        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL || !isGhostModeActive ||
+            pcmChunk.size !in 2..8192 || !voiceEngine.get().acceptsRoom(groupId?:"GLOBAL",secret)) return
+        if(liveVoicePending.incrementAndGet()>4){liveVoicePending.decrementAndGet();return}
         scope.launch {
-            if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
+                if(nearby.status.value.route!=NearbyRoute.ORIGINAL||!voiceEngine.get().acceptsRoom(groupId?:"GLOBAL",secret))return@launch
                 val payload = "V6_VOICE|${groupId ?: "GLOBAL"}|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
                 val encrypted = encrypt(payload, secret)
                 if (encrypted != "ERROR_ENCRYPTING") {
                     iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId), encrypted)
                     p2pEngine.get().broadcastMessage(encrypted)
                 }
-            } catch (e: Exception) { Timber.e(e) }
+            } catch (e: Exception) { Timber.e(e) } finally {liveVoicePending.decrementAndGet()}
         }
     }
 
@@ -529,9 +586,35 @@ class ShadowMeshService @Inject constructor(
                     msg.startsWith("G_MSG|") -> {
                         val parts = msg.split("|", limit = 3)
                         if (parts.size >= 3 && ((parts[1] == "GLOBAL" || parts[1] == myNodeId) && secret == globalKnowledge.masterSovereignSecret.value || globalKnowledge.sovereignGroups.value.any { it.groupId == parts[1] && it.sharedSecret == secret })) {
-                            globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], senderId)
+                            globalKnowledge.logEvent("DECRYPTOR", if(parts[1]==myNodeId)"[Legacy group-readable] "+parts[2] else parts[2], 5, parts[1], senderId)
                             sendIncomingNotification(senderId, parts[2])
                         } else if(nearbyRole==2)return false
+                    }
+                    msg.startsWith("P6_KEY|") -> {
+                        if(pubKey==null||secret!=globalKnowledge.masterSovereignSecret.value||nearbyRole!=0)return false
+                        val pk=Base64.decode(msg.substringAfter("|"),Base64.NO_WRAP)
+                        if(pk.size!=IndividualRatchet.KEY_BYTES)return false
+                        synchronized(individualLock){
+                            val prior=individualPeers[senderId]
+                            if(prior==null||!prior.publicKey.contentEquals(pk)){
+                                prior?.sender?.clear()
+                                individualPeers[senderId]=IndividualPeer(pk,IndividualRatchet.Sender(myNodeId,senderId,pk))
+                            }
+                        }
+                    }
+                    msg.startsWith("P6_MSG|") || msg.startsWith("P6_CALL|") -> {
+                        if(pubKey==null||secret!=globalKnowledge.masterSovereignSecret.value||nearbyRole!=0)return false
+                        val parts=msg.split("|",limit=3)
+                        if(parts.size!=3||parts[1]!=myNodeId)return false
+                        val plain=synchronized(individualLock){individualReceiver?.open(senderId,Base64.decode(parts[2],Base64.NO_WRAP),System.currentTimeMillis())} ?:return false
+                        if(msg.startsWith("P6_CALL|")){
+                            val json=java.util.zip.GZIPInputStream(plain.inputStream()).use{WireGuard.readLimited(it,32000)}.toString(Charsets.UTF_8)
+                            calls.get().receive(senderId,json)
+                        }else{
+                            val text=plain.toString(Charsets.UTF_8)
+                            globalKnowledge.logEvent("DECRYPTOR",text,5,myNodeId,senderId)
+                            sendIncomingNotification(senderId,text)
+                        }
                     }
                     msg.startsWith("RAW_CHUNK:") -> handleFileChunk(msg.substringAfter("RAW_CHUNK:"), senderId)
                     msg.startsWith("VOICE_FRAG:") -> handleVoiceChunk(msg.substringAfter("VOICE_FRAG:"), senderId)
@@ -628,6 +711,7 @@ class ShadowMeshService @Inject constructor(
             getIdentityPacket()?.let { enc ->
                 iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId = null), enc)
                 p2pEngine.get().broadcastMessage(enc)
+                advertiseIndividual(globalKnowledge.masterSovereignSecret.value)
             }
         }
     }

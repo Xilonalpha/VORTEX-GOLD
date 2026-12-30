@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL }
+enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE }
 data class NearbyPeer(val id: String, val label: String)
 data class NearbyStatus(
     val route: NearbyRoute = NearbyRoute.ORIGINAL,
@@ -40,7 +40,7 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
     @Volatile private var generation = 0L
     private val sendLock = Mutex()
     fun permissions(route: NearbyRoute): Array<String> = when(route) {
-        NearbyRoute.ORIGINAL -> emptyArray()
+        NearbyRoute.ORIGINAL, NearbyRoute.SATELLITE -> emptyArray()
         NearbyRoute.ACOUSTIC -> arrayOf(Manifest.permission.RECORD_AUDIO)
         NearbyRoute.OPTICAL -> arrayOf(Manifest.permission.CAMERA)
         NearbyRoute.WIFI_DIRECT -> if(Build.VERSION.SDK_INT >= 33)
@@ -66,6 +66,7 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
                 NearbyRoute.BLE -> BleMeshTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.ACOUSTIC -> AcousticTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
                 NearbyRoute.OPTICAL -> OpticalTransport(_optical,report){batch -> if(stamp==generation) incoming(batch) else null}
+                NearbyRoute.SATELLITE -> SatelliteTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
                 else -> return
             }
             adapter?.start()

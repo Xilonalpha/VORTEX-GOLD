@@ -1,4 +1,4 @@
-name: VORTEX Original R06
+name: VORTEX Original R07
 on:
   push:
     branches: [original-rebuild]
@@ -26,6 +26,10 @@ jobs:
         run: bash gradlew --no-daemon :app:assembleDebug
       - name: Unit tests and lint
         run: bash gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug
+      - name: Resolve runtime dependency inventory
+        run: |
+          mkdir -p app/build/reports/vortex
+          bash gradlew --no-daemon :app:dependencies --configuration debugRuntimeClasspath > app/build/reports/vortex/runtime-dependencies.txt
       - name: Verify debug signing
         run: |
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk
