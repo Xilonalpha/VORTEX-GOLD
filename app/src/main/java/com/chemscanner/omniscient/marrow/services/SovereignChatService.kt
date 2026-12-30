@@ -49,29 +49,27 @@ class SovereignChatService : Service() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SOVEREIGN:MESH_WAKE_LOCK").apply {
-                setReferenceCounted(false)
-                acquire(15 * 60 * 1000L)
+                acquire()
             }
             Timber.i("SECURITY: CPU WakeLock Acquired.")
         } catch (e: Exception) { Timber.e(e) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!globalKnowledge.checkInitialLicenseState()) { stopSelf(); return START_NOT_STICKY }
         val notification = createNotification()
         try {
             if (Build.VERSION.SDK_INT >= 34) { // Android 14+
                 // FIX: Sincronizăm tipul de serviciu cu Manifest-ul (specialUse)
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                startForeground(NOTIF_ID, notification)
             } else {
                 startForeground(NOTIF_ID, notification)
             }
         } catch (e: Exception) { 
             Timber.e(e)
-            stopSelf()
-            return START_NOT_STICKY
+            // Fallback în caz de eroare de permisiune la pornirea cu tip specific
+            startForeground(NOTIF_ID, notification)
         }
 
         shadowMesh.activateShadowMesh("SERVICE_START")
@@ -88,10 +86,8 @@ class SovereignChatService : Service() {
         heartbeatJob?.cancel()
         heartbeatJob = serviceScope.launch {
             while (isActive) {
-                if (!globalKnowledge.checkInitialLicenseState()) { shadowMesh.deactivateShadowMesh(); stopSelf(); break }
-                if (p2pEngine.engineRunning()) wakeLock?.acquire(15 * 60 * 1000L)
-                else wakeLock?.let { if (it.isHeld) it.release() }
-                delay(600000) // 10 min; bounded OS wake-lock lease
+                globalKnowledge.logEvent("SECURITY", "Background Pulse Active", 4)
+                delay(600000) // 10 min
             }
         }
     }
@@ -99,8 +95,8 @@ class SovereignChatService : Service() {
     private fun createNotification(): Notification {
         val pendingIntent = PendingIntent.getActivity(this, 0, Intent(this, SovereignMeshActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("VORTEX GOLD CE — mesh service")
-            .setContentText("Experimental local mesh service")
+            .setContentTitle("SOVEREIGN MESH ACTIVE")
+            .setContentText("Local peer discovery active when enabled")
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -123,4 +119,3 @@ class SovereignChatService : Service() {
         super.onDestroy()
     }
 }
-

@@ -21,8 +21,14 @@ main: CE 1.0.5, commit de referință 59a03139938d0b332ab094aa5cb98abb9e6fb695. 
 3. Creează ramură ultimate-integration din baseline verificat; păstrează main stabil. Nu șterge funcții sau înlocui transporturi fără păstrarea implementării originale și justificare. Nu activa cod defect doar pentru paritate.
 4. Integrează motorul de transport cu contract comun: capabilități reale, stări, rutare explicită, anulare, retry, ACK, deduplicare, limite, protecție la replay; fără fallback neautorizat. Compară SmartTransportRouter din Sov2re cu P2P GOLD. Hardware extern pentru LoRa/satelit unde este necesar.
 5. Integrează securitatea: identități individuale, autentificare obligatorie, management chei, protocol versionat, migrare, teste negative, audit; fără afirmații comerciale nevalidate.
-6. Recuperează voce/video, fișiere, Lens, AI local, IoT și celelalte module dovedite; verifică licențe și dependențe. Nu introduce servicii plătite fără aprobare.
+6. Recuperează voce/video, fișiere, Lens, IoT și celelalte module dovedite; verifică licențe și dependențe. Nu introduce servicii plătite fără aprobare.
 7. Teste cumulative JVM, Android instrumentat, lint, APK, matrice de regresie și teste fizice pe două telefoane (offline, LAN, Bluetooth, optic, voce, fișiere, întreruperi). Tor/VPN/satelit necesită infrastructura reală. Raportează blocajele.
 8. Livrează APK debug, raport cu SHA, teste și limitări. Nu publica release/Play Store fără aprobare. Nu declara produs final dacă funcții lipsesc sau nu sunt validate.
 ## Handoff obligatoriu după fiecare lot
 Actualizează docs/AI_HANDOFF.md cu data, branch, SHA, fișiere modificate/adăugate/șterse, funcții recuperate, decizii, rezultate exacte, linkuri CI, regresii, blocaje, următorul lot. Nu confunda test local cu test fizic. Nu inventa progres sau procente. Păstrează istoricul.
+
+## Scope decision — 2026-12-29 (owner authorized)
+Local artificial intelligence and Mentor Council AI are explicitly OUT OF SCOPE for VORTEX GOLD ULTIMATE. Do not recover, integrate, or allocate development lots to these modules. Preserve original archives and historical evidence unchanged. Prior plans mentioning AI recovery are superseded. Focus on secure communications, identity, transport, messaging, files, voice/video and offline reliability. Other modules remain subject to the existing audit mandate.
+
+## Restart R03 — mandat ulterior al proprietarului
+Reconstruiește din surse originale, nu din UE/CE. Păstrează main și ultimate-integration; noua ramură original-rebuild. Descoperire automată, fără configurare manuală a adreselor, fără AI. Nu publica secrete/arhive/versiuni comerciale. Corecțiile validate din CE se recuperează punctual, fără schimbarea arhitecturii originale.

@@ -2,9 +2,8 @@ package com.chemscanner.omniscient.marrow.repository
 
 import android.content.Context
 import com.chemscanner.omniscient.BuildConfig
-import com.chemscanner.omniscient.security.SecretStore
-import com.chemscanner.omniscient.security.WireGuard
 import com.chemscanner.omniscient.security.SignedLicense
+import com.chemscanner.omniscient.security.SecretStore
 import androidx.core.content.edit
 import com.chemscanner.omniscient.marrow.data.dao.SystemEventDao
 import com.google.gson.Gson
@@ -35,9 +34,12 @@ class GlobalKnowledgeRepository @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gson = Gson()
+    private val secretStore = SecretStore(context)
     private val prefs = context.getSharedPreferences("SOVEREIGN_CORE_PREFS", Context.MODE_PRIVATE)
 
-    private val secretStore = SecretStore(context)
+    companion object {
+        private const val TRIAL_DURATION_MS = 30L * 24 * 60 * 60 * 1000
+    }
 
     private val _events = MutableStateFlow<List<SystemEvent>>(emptyList())
     val events = _events.asStateFlow()
@@ -79,16 +81,23 @@ class GlobalKnowledgeRepository @Inject constructor(
     private val _isLicensed = MutableStateFlow(checkInitialLicenseState())
     val isLicensed = _isLicensed.asStateFlow()
 
-    private val _licenseType = MutableStateFlow(if (BuildConfig.DEBUG) "DEMO" else if (checkInitialLicenseState()) "PREMIUM" else "NONE")
+    private val _licenseType = MutableStateFlow(if (BuildConfig.DEBUG) "DEBUG TEST" else if (checkInitialLicenseState()) "PREMIUM" else "NONE")
     val licenseType = _licenseType.asStateFlow()
 
-    private val _atomicOffset = MutableStateFlow(0L)
+    private val _atomicOffset = MutableStateFlow(prefs.getLong("atomic_offset", 0L))
     val atomicOffset = _atomicOffset.asStateFlow()
 
-    // Remote packets must never set the local security clock.
-    fun updateAtomicOffset(newOffset: Long) = Unit
-    fun getSovereignTime(): Long = System.currentTimeMillis()
-    fun checkInitialLicenseState(): Boolean = BuildConfig.DEBUG ||
+    fun updateAtomicOffset(newOffset: Long) {
+        if (Math.abs(newOffset - _atomicOffset.value) > 1000) {
+            _atomicOffset.value = newOffset
+            prefs.edit().putLong("atomic_offset", newOffset).apply()
+            logEvent("TIME_SYNC", "Clock Adjusted: ${newOffset}ms", 2)
+        }
+    }
+
+    fun getSovereignTime(): Long = System.currentTimeMillis() + _atomicOffset.value
+
+    private fun checkInitialLicenseState(): Boolean = BuildConfig.DEBUG ||
         SignedLicense.verify(getActiveLicenseCode(), BuildConfig.LICENSE_ISSUER_PUBLIC_KEY, System.currentTimeMillis() / 1000)
 
     private fun loadGroups(): List<SovereignGroup> {
@@ -106,7 +115,7 @@ class GlobalKnowledgeRepository @Inject constructor(
     fun verifyLicense(code: String): Boolean {
         val token = code.trim()
         if (!SignedLicense.verify(token, BuildConfig.LICENSE_ISSUER_PUBLIC_KEY, System.currentTimeMillis() / 1000)) return false
-        if (runCatching { secretStore.put("active_code", token) }.isFailure) return false
+        secretStore.put("active_code", token)
         _isLicensed.value = true
         _licenseType.value = "PREMIUM"
         return true
@@ -116,9 +125,9 @@ class GlobalKnowledgeRepository @Inject constructor(
 
     fun revokeLicense() {
         scope.launch {
-            secretStore.put("active_code", "")
             _isLicensed.value = false
             _licenseType.value = "NONE"
+            secretStore.put("active_code", "")
             prefs.edit().apply {
                 putBoolean("core_licensed", false)
                 remove("active_code")
@@ -147,23 +156,23 @@ class GlobalKnowledgeRepository @Inject constructor(
     }
 
     fun createGroup(name: String, secret: String) {
-        if (!WireGuard.validSecret(secret) || _sovereignGroups.value.size >= 16) return
-        val invite = UUID.randomUUID().toString().replace("-", "").take(16).uppercase()
+        val invite = UUID.randomUUID().toString().take(6).uppercase(Locale.ROOT)
         val newGroup = SovereignGroup(
             groupId = "GRP_INV_$invite",
-            inviteCode = invite,
             groupName = name,
-            sharedSecret = secret
+            sharedSecret = secret,
+            inviteCode = invite
         )
         val updatedList = _sovereignGroups.value + newGroup
-        if (runCatching { saveGroups(updatedList) }.isFailure) return
         _sovereignGroups.value = updatedList
+        saveGroups(updatedList)
         setActiveGroup(newGroup.groupId)
         logEvent("SYSTEM", "New Sovereign Node: $name", 5)
     }
 
-    fun joinGroupViaInvite(inviteCode: String, secret: String): Boolean {
-        if (!inviteCode.matches(Regex("[A-F0-9]{16}")) || !WireGuard.validSecret(secret) || _sovereignGroups.value.size >= 16) return false
+    fun joinGroupViaInvite(rawInvite: String, secret: String): Boolean {
+        val inviteCode = rawInvite.trim().uppercase(Locale.ROOT)
+        if (inviteCode.length < 6 || secret.length < 4) return false
         
         if (_sovereignGroups.value.any { it.inviteCode == inviteCode }) return true
         val newGroup = SovereignGroup(
@@ -173,8 +182,8 @@ class GlobalKnowledgeRepository @Inject constructor(
             inviteCode = inviteCode
         )
         val updatedList = _sovereignGroups.value + newGroup
-        if (runCatching { saveGroups(updatedList) }.isFailure) return false
         _sovereignGroups.value = updatedList
+        saveGroups(updatedList)
         setActiveGroup(newGroup.groupId)
         logEvent("SYSTEM", "Handshake Established: $inviteCode", 5)
         return true
@@ -218,14 +227,19 @@ class GlobalKnowledgeRepository @Inject constructor(
     fun updateSovereignSecret(secret: String) { 
         // FIX: Actualizăm Master Secret doar dacă NU suntem într-un grup (ca să nu suprascriem parola ta cu a grupului)
         if (_activeGroupId.value == null || !_activeGroupId.value!!.startsWith("GRP_")) {
-            if (secret.isNotEmpty() && !WireGuard.validSecret(secret)) return
-            if (runCatching { secretStore.put("master_secret", secret) }.isFailure) return
-            _masterSovereignSecret.value = secret
+            _masterSovereignSecret.value = secret 
             _activeSovereignSecret.value = secret
+            secretStore.put("master_secret", secret)
         }
     }
 
-    fun getRemainingTrialDays(): Long = 0L
+    fun getRemainingTrialDays(): Long {
+        val activationDate = prefs.getLong("activation_timestamp", 0L)
+        if (activationDate == 0L) return 30L
+        val elapsed = System.currentTimeMillis() - activationDate
+        val remaining = TRIAL_DURATION_MS - elapsed
+        return if (remaining > 0) remaining / (24L * 60 * 60 * 1000) else 0L
+    }
 
     fun updateNeuralLoad(load: Float) { _neuralLoad.value = load }
 
@@ -241,7 +255,7 @@ class GlobalKnowledgeRepository @Inject constructor(
             logEvent("SECURITY", "NUCLEAR WIPE IN PROGRESS", 5)
             systemEventDao.deleteAll()
             secretStore.clear()
-            prefs.edit().clear().apply()
+            prefs.edit().clear().commit()
             android.os.Process.killProcess(android.os.Process.myPid())
         }
     }

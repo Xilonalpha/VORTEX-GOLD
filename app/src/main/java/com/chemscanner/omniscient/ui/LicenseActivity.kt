@@ -1,7 +1,6 @@
 package com.chemscanner.omniscient.ui
 
 import android.content.Intent
-import com.chemscanner.omniscient.MainActivity
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -40,7 +39,7 @@ class LicenseActivity : ComponentActivity() {
             )) {
                 Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
                     LicenseScreen(globalKnowledge) {
-                        val intent = Intent(this, MainActivity::class.java)
+                        val intent = Intent(this, SovereignMeshActivity::class.java)
                         startActivity(intent)
                         finish()
                     }
@@ -110,6 +109,18 @@ fun LicenseScreen(
         
         Spacer(Modifier.height(16.dp))
         
-        Text("Contact the authorized issuer for a signed VORTEX GOLD CE license.", color = Color.Gray, fontSize = 12.sp)
+        OutlinedButton(
+            onClick = {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/cozkai"))
+                context.startActivity(intent)
+            },
+            modifier = Modifier.fillMaxWidth(),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Color.Yellow),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
+        ) {
+            Icon(Icons.Default.ShoppingCart, null, tint = Color.Yellow)
+            Spacer(Modifier.width(8.dp))
+            Text("PURCHASE LICENSE", color = Color.Yellow)
+        }
     }
 }

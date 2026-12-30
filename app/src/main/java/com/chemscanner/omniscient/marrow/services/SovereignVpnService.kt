@@ -95,7 +95,7 @@ class SovereignVpnService : VpnService() {
     private fun createNotification(): Notification {
         return NotificationCompat.Builder(this, "MARROW_VPN")
             .setContentTitle("Sovereign VPN Active")
-            .setContentText("Status: PQ-ENCRYPTED (Background Persistence)")
+            .setContentText("Experimental VPN relay (unvalidated)")
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
@@ -112,12 +112,19 @@ class SovereignVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        globalKnowledge.logEvent("SYSTEM", "VPN disabled in CE alpha: relay not validated", 3)
-        stopSelf()
-        return START_NOT_STICKY
+        if (intent?.action == "STOP") { stopVpn(); return START_NOT_STICKY }
+        startVpn()
+        return START_STICKY
     }
 
+    private fun relayValidated(): Boolean = false // No authenticated IP relay implementation in original.
+
     private fun startVpn() {
+        if (!relayValidated()) {
+            globalKnowledge.logEvent("VPN_SECURITY", "VPN relay not validated; system traffic unchanged.", 2)
+            stopSelf()
+            return
+        }
         if (isVpnActive) return
         isVpnActive = true
         iotBridge.setVpnCallback { data -> writeResponseToTunnel(data) }
@@ -126,7 +133,7 @@ class SovereignVpnService : VpnService() {
             try {
                 val builder = Builder()
                     .addAddress("10.0.0.2", 24)
-                    .addAddress("fd00:xilon::2", 64)
+                    .addAddress("fd00:7869:6c6f:6e::2", 64)
                     .addRoute("0.0.0.0", 0)
                     .addRoute("::", 0)
                     .addDnsServer("9.9.9.9")

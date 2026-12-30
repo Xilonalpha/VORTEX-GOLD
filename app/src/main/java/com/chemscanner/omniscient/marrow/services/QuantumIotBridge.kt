@@ -7,6 +7,7 @@ import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.asStateFlow
 import org.eclipse.paho.client.mqttv3.*
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import java.net.DatagramPacket
@@ -62,7 +63,17 @@ class QuantumIotBridge @Inject constructor(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var gridEnabled = false
+    private val _gridActive = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val gridActive = _gridActive.asStateFlow()
     private var mqttClient: MqttClient? = null
+
+    fun toggleGrid() {
+        gridEnabled = !gridEnabled
+        if (gridEnabled) setupMqtt("ssl://broker.emqx.io:8883") else scope.launch {
+            runCatching { mqttClient?.disconnect() }; runCatching { mqttClient?.close() }; mqttClient = null; subscribedTopics.clear(); _gridActive.value = false
+        }
+    }
     private val clientId by lazy { "N_${UUID.randomUUID().toString().take(6)}" }
 
     private var vpnResponseCallback: ((ByteArray) -> Unit)? = null
@@ -71,8 +82,16 @@ class QuantumIotBridge @Inject constructor(
     private val subscribedTopics = ConcurrentHashMap.newKeySet<String>()
 
     init {
-        // Commercial alpha is local-only. Public MQTT, external relay and remote revocation
-        // are deliberately not started until authenticated deployment is provisioned.
+        scope.launch {
+            delay(2000)
+            if (gridEnabled) setupMqtt("ssl://broker.emqx.io:8883")
+        }
+        startTopicRotationLoop()
+        startNodeWatchdog()
+        monitorAndPublish()
+        observeSatelliteStatus()
+        observeGroupChanges()
+        observeTimeSync()
     }
 
     private fun startTopicRotationLoop() {
@@ -90,7 +109,7 @@ class QuantumIotBridge @Inject constructor(
     private fun observeSatelliteStatus() {
         scope.launch {
             starlinkService.get().isSatelliteActive.collect { isActive ->
-                if (isActive) Timber.i("Satellite relay not configured")
+                if (isActive && gridEnabled) setupMqtt("ssl://broker.emqx.io:8883")
             }
         }
     }
@@ -111,12 +130,12 @@ class QuantumIotBridge @Inject constructor(
         }
     }
 
-    fun isConnected(): Boolean = mqttClient?.isConnected == true
+    fun isConnected(): Boolean = gridEnabled && mqttClient?.isConnected == true
     fun setVpnCallback(callback: (ByteArray) -> Unit) { vpnResponseCallback = callback }
 
     private fun setupMqtt(url: String) {
-        if (!url.startsWith("ssl://")) return
         scope.launch {
+            if (!gridEnabled) return@launch
             try {
                 mqttClient?.let { if (it.isConnected) it.disconnect() }
                 mqttClient = MqttClient(url, clientId, MemoryPersistence())
@@ -125,15 +144,18 @@ class QuantumIotBridge @Inject constructor(
                     connectionTimeout = 30
                     keepAliveInterval = 60
                     isAutomaticReconnect = true
+                    isHttpsHostnameVerificationEnabled = true
                 }
                 
                 mqttClient?.setCallback(object : MqttCallbackExtended {
                     override fun connectComplete(reconnect: Boolean, serverURI: String?) {
+                        _gridActive.value = true
                         resubscribeAll()
-                        globalKnowledge.logEvent("STEALTH_GRID", "Xilon Grid Online. Metadata Isolation Enabled.", 5)
+                        globalKnowledge.logEvent("STEALTH_GRID", "Xilon Grid Online. TLS broker connected; metadata visible to broker.", 5)
                         shadowMesh.get().broadcastMyIdentity()
                     }
                     override fun connectionLost(p0: Throwable?) {
+                        _gridActive.value = false
                         Timber.w("STEALTH_GRID: Connection lost. Reconnecting...")
                     }
                     override fun messageArrived(topic: String?, message: MqttMessage?) {
@@ -146,7 +168,7 @@ class QuantumIotBridge @Inject constructor(
                 Timber.e(e, "STEALTH_GRID: Connection failed")
                 yield()
                 delay(10000)
-                setupMqtt(url) 
+                if (gridEnabled) setupMqtt(url) 
             }
         }
     }
@@ -162,7 +184,7 @@ class QuantumIotBridge @Inject constructor(
         val functionalChannels = listOf(
             TOPIC_GENERAL, TOPIC_MEDIA, TOPIC_VOICE, TOPIC_SIGNALING,
             TOPIC_QUANTUM, VPN_RELAY_REQ, VPN_RELAY_RES, 
-            AI_RELAY_REQUEST, AI_RELAY_RESPONSE, LICENSE_REVOCATION
+            LICENSE_REVOCATION
         )
         
         for (win in windows) {
@@ -201,7 +223,7 @@ class QuantumIotBridge @Inject constructor(
             val isRevocation = listOf(0L, 1L, -1L, 2L, -2L).any { topic == getStealthTopic(LICENSE_REVOCATION, masterSecret, sovereignTime, it) }
             
             if (isRevocation) {
-                Timber.w("Remote license revocation disabled")
+                // Unsigned public broker revocation is not trusted.
             } else {
                 shadowMesh.get().decryptAndHandle(payload, ShadowMeshService.MessageSource.GRID_MQTT)
             }
@@ -279,22 +301,13 @@ class QuantumIotBridge @Inject constructor(
         }
     }
 
-    fun tunnelAiRequest(prompt: String) {
-        globalKnowledge.setRelayResponse(null)
-        val sec = globalKnowledge.activeSovereignSecret.value.ifEmpty { "DEFAULT" }
-        val sovereignTime = globalKnowledge.getSovereignTime()
-        val topic = getStealthTopic(AI_RELAY_REQUEST, sec, sovereignTime)
-        val enc = shadowMesh.get().encrypt("AI_REQ|$prompt", sec)
-        if (isConnected()) publishSignal(topic, enc) else p2pEngine.get().broadcastMessage(enc)
-    }
-
     fun publishSignal(topic: String, payload: String) {
         try {
             if (isConnected()) {
                 val message = MqttMessage(payload.toByteArray()).apply { qos = 1 }
                 mqttClient?.publish(topic, message)
             } else {
-                // No automatic optical or mesh forwarding from the disabled MQTT bridge.
+                // Caller already selects local P2P; no implicit optical flash.
             }
         } catch (e: Exception) {
             Timber.e("STEALTH_GRID: Failed to publish signal to $topic")

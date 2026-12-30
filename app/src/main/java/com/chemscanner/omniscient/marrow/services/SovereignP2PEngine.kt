@@ -14,12 +14,10 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import java.security.MessageDigest
-import com.chemscanner.omniscient.security.WireGuard
-import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicLong
-import android.os.SystemClock
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import com.chemscanner.omniscient.security.WireGuard
+import java.util.concurrent.Semaphore
 
 /**
  * VORTEX P2P ENGINE v5.4 - BROADCAST RECOVERY
@@ -40,39 +38,33 @@ class SovereignP2PEngine @Inject constructor(
         // FIXED: Folosim Broadcast universal pentru compatibilitate maximă cu Hotspot-uri
         private const val DISCOVERY_BROADCAST = "255.255.255.255" 
         private const val DISCOVERY_INTERVAL = 5000L 
-        private const val MAX_UDP_BUFFER = 65507 
+        private const val MAX_UDP_BUFFER = 65507
+        private const val MAX_PEERS = 128 
     }
     
     private val knownPeers = ConcurrentHashMap<String, PeerInfo>()
     private val messageHistory = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
-    @Volatile private var udpSocket: DatagramSocket? = null
-    @Volatile private var tcpServer: ServerSocket? = null
+    private var udpSocket: DatagramSocket? = null
+    private var tcpServer: ServerSocket? = null
     @Volatile private var isEngineRunning = false
-    private val connectionSlots = Semaphore(16)
-    private val sendSlots = Semaphore(8)
-    private val batchSlots = Semaphore(2)
-    private val generation = AtomicLong(0)
-    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
-    @Volatile private var myBlindedId: String = ""
+    private val clients = Semaphore(16)
+    private val outbound = Semaphore(32)
+    private val openClients = ConcurrentHashMap.newKeySet<Socket>()
+    private var myBlindedId: String = ""
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     data class PeerInfo(val ip: String, var lastSeen: Long)
 
-    fun engineRunning(): Boolean = isEngineRunning
-
-    fun peerCount(): Int = knownPeers.values.map { it.ip }.distinct().size
-
     @Synchronized fun startEngine() {
         if (isEngineRunning) return
         isEngineRunning = true
-        val epoch = generation.incrementAndGet()
         acquireLocks()
         myBlindedId = generateBlindedId()
-        startDiscoveryReceiver(epoch)
-        startTcpServer(epoch)
-        startDiscoveryLoop(epoch)
+        startDiscoveryReceiver()
+        startTcpServer()
+        startDiscoveryLoop()
         globalKnowledge.logEvent("VORTEX", "Vortex Broadcast Engine Online", 5)
     }
 
@@ -96,26 +88,18 @@ class SovereignP2PEngine @Inject constructor(
             .joinToString("") { "%02x".format(it) }.take(8).uppercase()
     }
 
-    private fun running(epoch: Long) = isEngineRunning && generation.get() == epoch
-
-    private fun startDiscoveryReceiver(epoch: Long) {
+    private fun startDiscoveryReceiver() {
         scope.launch {
             try {
                 // FIXED: Bind pe 0.0.0.0 pentru a asculta pe toate interfețele (Hotspot + Wi-Fi)
-                val local = DatagramSocket(null).apply {
+                udpSocket = DatagramSocket(VORTEX_UDP_PORT, InetAddress.getByName("0.0.0.0")).apply {
                     broadcast = true
                     reuseAddress = true
-                    bind(InetSocketAddress("0.0.0.0", VORTEX_UDP_PORT))
-                }
-                synchronized(this@SovereignP2PEngine) {
-                    if (!running(epoch)) { local.close(); return@launch }
-                    udpSocket = local
                 }
                 val buffer = ByteArray(2048)
-                while (running(epoch)) {
+                while (isEngineRunning) {
                     val packet = DatagramPacket(buffer, buffer.size)
-                    local.receive(packet)
-                    if (!running(epoch)) break
+                    udpSocket?.receive(packet)
                     val data = String(packet.data, 0, packet.length)
                     val senderIp = packet.address?.hostAddress ?: continue
                     
@@ -126,35 +110,26 @@ class SovereignP2PEngine @Inject constructor(
                         }
                     }
                 }
-            } catch (e: Exception) { synchronized(this@SovereignP2PEngine) { if (running(epoch)) { Timber.e(e); stopEngine() } } }
+            } catch (e: Exception) { if (isEngineRunning) Timber.e(e) }
         }
     }
 
-    private fun startTcpServer(epoch: Long) {
+    private fun startTcpServer() {
         scope.launch {
             try {
-                val local = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(VORTEX_TCP_PORT))
+                tcpServer = ServerSocket(VORTEX_TCP_PORT)
+                while (isEngineRunning) {
+                    val socket = tcpServer?.accept() ?: break
+                    if (clients.tryAcquire()) {
+                        openClients.add(socket)
+                        handleTcpClient(socket)
+                    } else socket.close()
                 }
-                synchronized(this@SovereignP2PEngine) {
-                    if (!running(epoch)) { local.close(); return@launch }
-                    tcpServer = local
-                }
-                while (running(epoch)) {
-                    val socket = local.accept()
-                    handleTcpClient(socket, epoch)
-                }
-            } catch (e: Exception) { synchronized(this@SovereignP2PEngine) { if (running(epoch)) { Timber.e(e); stopEngine() } } }
+            } catch (e: Exception) { if (isEngineRunning) Timber.e(e) }
         }
     }
 
-    private fun handleTcpClient(socket: Socket, epoch: Long) {
-        if (!connectionSlots.tryAcquire()) { socket.close(); return }
-        synchronized(this) {
-            if (!running(epoch)) { socket.close(); connectionSlots.release(); return }
-            activeSockets.add(socket)
-        }
+    private fun handleTcpClient(socket: Socket) {
         scope.launch {
             try {
                 socket.soTimeout = 5000
@@ -162,29 +137,30 @@ class SovereignP2PEngine @Inject constructor(
                 socket.use { s ->
                     val input = DataInputStream(s.getInputStream())
                     val type = input.readUTF()
-                    if (type !in setOf("IDENTITY_SYNC", "MESH_MSG")) return@use
+                    if (type != "IDENTITY_SYNC" && type != "MESH_MSG") return@use
                     val payloadBytes = WireGuard.readField(input, 1, WireGuard.MAX_FRAME)
-                    if (!running(epoch)) return@use
                     val payload = String(payloadBytes, Charsets.UTF_8)
                     
                     when (type) {
                         "IDENTITY_SYNC" -> {
                             shadowMesh.get().decryptAndHandle(payload, ShadowMeshService.MessageSource.LOCAL_MESH, senderIp)
+                            // Discovery triggers identity exchange only once per peer; no recursive reply.
                         }
                         "MESH_MSG" -> {
                             shadowMesh.get().decryptAndHandle(payload, ShadowMeshService.MessageSource.LOCAL_MESH, senderIp)
                         }
                     }
                 }
-            } catch (e: Exception) { Timber.w("VORTEX: rejected inbound frame") }
-            finally { activeSockets.remove(socket); runCatching { socket.close() }; connectionSlots.release() }
+            } catch (e: Exception) { }
+            finally { openClients.remove(socket); runCatching { socket.close() }; clients.release() }
         }
     }
 
     @Synchronized fun registerPeer(nodeId: String, ip: String) {
-        if (!isEngineRunning || nodeId.length !in 8..66 || (!knownPeers.containsKey(nodeId) && knownPeers.size >= 128)) return
+        if (!isEngineRunning || !nodeId.matches(Regex("[A-Za-z0-9_]{1,64}"))) return
         val isNew = !knownPeers.containsKey(nodeId)
-        knownPeers[nodeId] = PeerInfo(ip, SystemClock.elapsedRealtime())
+        if (isNew && knownPeers.size >= MAX_PEERS) return
+        knownPeers[nodeId] = PeerInfo(ip, System.currentTimeMillis())
         if (isNew) {
             Timber.i("VORTEX: Peer $nodeId registered at $ip")
             globalKnowledge.logEvent("VORTEX", "New Peer Detected: $nodeId", 4)
@@ -202,61 +178,35 @@ class SovereignP2PEngine @Inject constructor(
     }
 
     private fun sendTcpData(ip: String, type: String, payload: String) {
-        val epoch = generation.get()
-        if (!running(epoch) || !sendSlots.tryAcquire()) return
+        if (!isEngineRunning || payload.toByteArray(Charsets.UTF_8).size !in 1..WireGuard.MAX_FRAME || !outbound.tryAcquire()) return
         scope.launch {
-            try { sendFrame(ip, type, payload, epoch) }
-            finally { sendSlots.release() }
+            try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(ip, VORTEX_TCP_PORT), 4000)
+                    val output = DataOutputStream(s.getOutputStream())
+                    output.writeUTF(type)
+                    val bytes = payload.toByteArray(Charsets.UTF_8)
+                    output.writeInt(bytes.size)
+                    output.write(bytes)
+                    output.flush()
+                }
+            } catch (e: Exception) { }
+            finally { outbound.release() }
         }
     }
 
-    private fun sendFrame(ip: String, type: String, payload: String, epoch: Long): Boolean {
-        val bytes = payload.toByteArray(Charsets.UTF_8)
-        if (!running(epoch) || bytes.size !in 1..WireGuard.MAX_FRAME) return false
-        val socket = Socket()
-        synchronized(this) {
-            if (!running(epoch)) { socket.close(); return false }
-            activeSockets.add(socket)
-        }
-        return try {
-            socket.use { s ->
-                s.connect(InetSocketAddress(ip, VORTEX_TCP_PORT), 4000)
-                val output = DataOutputStream(s.getOutputStream())
-                output.writeUTF(type)
-                output.writeInt(bytes.size)
-                output.write(bytes)
-                output.flush()
-            }
-            true // Local socket write, NOT a receiver acknowledgement.
-        } catch (_: Exception) { Timber.w("VORTEX: send failed"); false }
-        finally { activeSockets.remove(socket); runCatching { socket.close() } }
-    }
-
-    // Backpressure for attachments; evaluate socket writes before next fragment.
-    suspend fun broadcastMessageAwait(payload: String): Int = withContext(Dispatchers.IO) {
-        val epoch = generation.get()
-        if (!running(epoch) || !batchSlots.tryAcquire()) return@withContext 0
-        try {
-            knownPeers.values.map { it.ip }.distinct().count { ip ->
-                currentCoroutineContext().ensureActive()
-                sendFrame(ip, "MESH_MSG", payload, epoch)
-            }
-        } finally { batchSlots.release() }
-    }
-
-    private fun startDiscoveryLoop(epoch: Long) {
+    private fun startDiscoveryLoop() {
         scope.launch {
-            while (running(epoch)) {
-                broadcastLocalPresence(epoch)
-                knownPeers.entries.removeIf { SystemClock.elapsedRealtime() - it.value.lastSeen > 300000 }
+            while (isEngineRunning) {
+                broadcastLocalPresence()
+                knownPeers.entries.removeIf { System.currentTimeMillis() - it.value.lastSeen > 300000 }
                 delay(DISCOVERY_INTERVAL)
             }
         }
     }
 
-    private fun broadcastLocalPresence(epoch: Long) {
+    private fun broadcastLocalPresence() {
         scope.launch {
-            if (!running(epoch)) return@launch
             try {
                 val data = "V_HELLO:$myBlindedId".toByteArray()
                 // FIXED: Trimitem pe adresa de Broadcast pentru a "trezi" telefoanele din jur
@@ -274,27 +224,23 @@ class SovereignP2PEngine @Inject constructor(
     }
 
     fun broadcastMessage(payload: String) {
-        knownPeers.values.distinctBy { it.ip }.forEach { peer ->
-            sendTcpData(peer.ip, "MESH_MSG", payload)
+        knownPeers.values.map { it.ip }.distinct().forEach { ip ->
+            sendTcpData(ip, "MESH_MSG", payload)
         }
     }
 
     fun updatePeerActivity(nodeId: String, ip: String? = null) {
-        if (ip != null) {
-            knownPeers.entries.filter { it.value.ip == ip }.forEach { it.value.lastSeen = SystemClock.elapsedRealtime() }
-        } else knownPeers[nodeId]?.lastSeen = SystemClock.elapsedRealtime()
+        if (ip != null) registerPeer(nodeId, ip)
+        else knownPeers[nodeId]?.lastSeen = System.currentTimeMillis()
     }
 
     @Synchronized fun stopEngine() {
         isEngineRunning = false
-        generation.incrementAndGet()
-        activeSockets.forEach { runCatching { it.close() } }
         multicastLock?.let { if (it.isHeld) it.release() }
         wifiLock?.let { if (it.isHeld) it.release() }
         udpSocket?.close()
         tcpServer?.close()
-        udpSocket = null
-        tcpServer = null
+        openClients.forEach { runCatching { it.close() } }
         knownPeers.clear()
         messageHistory.clear()
     }

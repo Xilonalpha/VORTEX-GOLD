@@ -3,5 +3,7 @@
 local.properties
 *.jks
 *.keystore
-*.pem
 google-services.json
+*.apk
+*.aab
+build-attempt.log

@@ -43,7 +43,7 @@ class ExternalBridgeService @Inject constructor(
             // We notify the peer via our sovereign channel that a "Ghost Call" is coming
             // through a specific platform, using a temporary relay identity.
             val relayToken = java.util.UUID.randomUUID().toString().take(8)
-            // No unauthenticated cleartext relay in CE alpha.
+            // External app launches do not establish an anonymous relay.
 
             // 2. PHANTOM INTENT (Idea 1): Open the external app directly
             // We use Deep-Links to skip the contact list and jump to the call interface.
@@ -67,7 +67,7 @@ class ExternalBridgeService @Inject constructor(
             setPackage("com.whatsapp")
         }
         context.startActivity(intent)
-        globalKnowledge.logEvent("BRIDGE", "WhatsApp Phantom Intent Dispatched. External app controls privacy.", 5)
+        globalKnowledge.logEvent("BRIDGE", "WhatsApp Phantom Intent Dispatched. External application controls identity.", 5)
     }
 
     private fun launchTelegramPhantom(username: String) {
@@ -87,7 +87,7 @@ class ExternalBridgeService @Inject constructor(
             setPackage("org.thoughtcrime.securesms")
         }
         context.startActivity(intent)
-        globalKnowledge.logEvent("BRIDGE", "Signal Ghost Link Active. External app controls privacy.", 5)
+        globalKnowledge.logEvent("BRIDGE", "Signal Ghost Link Active. External application controls metadata.", 5)
     }
 
     /**

@@ -4,11 +4,6 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
-    <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <uses-feature android:name="android.software.ipsec_tunnels" android:required="false" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -20,13 +15,18 @@
 
     <!-- PERMISIUNI CRITICE PENTRU P2P MESH -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Satellite transport is queried via public ConnectivityManager APIs. -->
+    <!-- PERMISIUNI SATELIT (ANDROID 15+) -->
 
-    <!-- Attachments use the system content picker and app-private storage. -->
+
+    <!-- PERMISIUNI STOCARE (PENTRU DOCUMENTE ȘI MEDIA) -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
 
     <application
         android:name=".OmniscientApp"
@@ -38,7 +38,6 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.SOVEREIGNCHAT"
-        android:usesCleartextTraffic="false"
         android:networkSecurityConfig="@xml/network_security_config">
 
         <activity
@@ -50,10 +49,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <activity android:name=".ui.PrivacyTransportActivity" android:exported="false" />
-
-        <activity android:name=".ui.OpticalTransferActivity" android:exported="false" android:screenOrientation="fullSensor" />
 
         <activity
             android:name=".ui.LicenseActivity"
@@ -70,7 +65,7 @@
             android:name=".marrow.services.SovereignChatService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="specialUse|connectedDevice">
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Sovereign Mesh Communication and Peer-to-Peer Synchronization" />
@@ -78,7 +73,7 @@
 
         <service
             android:name=".marrow.services.SovereignVpnService"
-            android:enabled="false"
+            android:enabled="true"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="specialUse">
@@ -93,5 +88,3 @@
     </application>
 
 </manifest>
-
-

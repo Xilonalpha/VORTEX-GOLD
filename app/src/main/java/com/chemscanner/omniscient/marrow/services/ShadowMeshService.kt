@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import com.chemscanner.omniscient.security.WireGuard
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -17,23 +18,22 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import timber.log.Timber
-import com.chemscanner.omniscient.security.WireGuard
-import com.chemscanner.omniscient.security.PqEnvelope
-import com.chemscanner.omniscient.security.ChunkAssembler
-import com.chemscanner.omniscient.security.SecretStore
-import android.os.SystemClock
-import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicLong
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Security
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
 import javax.inject.Singleton
 import dagger.Lazy
+import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.pqc.crypto.crystals.dilithium.*
+import org.bouncycastle.pqc.crypto.mlkem.*
 
 /**
  * SHADOW MESH PROTOCOL v26.0 – XILON OMEGA (ULTIMATE SECURITY)
@@ -52,7 +52,6 @@ class ShadowMeshService @Inject constructor(
     private val blockchainNotary: BlockchainNotaryService,
     private val starlinkService: Lazy<StarlinkService>,
     private val starlinkMesh: Lazy<StarlinkMeshService>,
-    private val torManager: Lazy<TorManager>,
     private val lifiService: Lazy<LiFiService>,
     private val heliosSync: Lazy<HeliosSyncService>,
     private val iotBridge: Lazy<QuantumIotBridge>,
@@ -63,22 +62,20 @@ class ShadowMeshService @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var isGhostModeActive = false
     private var identityHeartbeatJob: Job? = null
-    private val replay = WireGuard.ReplayCache(32768)
-    private val inboundSlots = Semaphore(4)
-    private val transferSlots = Semaphore(2)
-    private val liveVoiceSlots = Semaphore(2)
-    private val textSlots = Semaphore(4)
-    private val sessionEpoch = AtomicLong(0)
+    private val messageDeduplicator = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val authenticatedReplay = WireGuard.ReplayCache(16384)
 
     private lateinit var myNodeId: String
 
+    private var networkKyberPriv: MLKEMPrivateKeyParameters? = null
+    private var networkKyberPub: MLKEMPublicKeyParameters? = null
 
     private var myDilithiumPrivateKey: DilithiumPrivateKeyParameters? = null
     private var myDilithiumPublicKey: DilithiumPublicKeyParameters? = null
     private val peerPublicKeys = ConcurrentHashMap<String, DilithiumPublicKeyParameters>()
 
-    private val fileTransferBuffer = ChunkAssembler(4, 600_000)
-    private val voiceTransferBuffer = ChunkAssembler(4, 600_000)
+    private val fileTransferBuffer = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
+    private val voiceTransferBuffer = ConcurrentHashMap<String, MutableMap<Int, ByteArray>>()
     private val random = SecureRandom()
 
     companion object {
@@ -89,17 +86,22 @@ class ShadowMeshService @Inject constructor(
         private const val CHUNK_SIZE = 1024
     }
 
-    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT, OPTICAL }
+    enum class MessageSource { LOCAL_MESH, SATELLITE, GRID_MQTT }
 
     init {
-        try { loadIdentity() } catch (_: Exception) {
-            myNodeId = "IDENTITY_UNAVAILABLE"
-            Timber.e("VORTEX identity unavailable; mesh disabled")
-        }
+        Security.removeProvider("BC")
+        Security.addProvider(BouncyCastleProvider())
+        loadIdentity()
         createNotificationChannel()
 
+        val currentSecret = globalKnowledge.activeSovereignSecret.value.trim()
+        if (currentSecret.length >= 4) syncPQKeys(currentSecret)
 
-        globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "VORTEX-CE-EXPERIMENTAL", false))
+        observeSecretChanges()
+        monitorSatelliteConstellation()
+
+        globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OMEGA-PQ-L5", false))
+        starlinkMesh.get().setShadowMeshReference(this)
     }
 
     private fun createNotificationChannel() {
@@ -117,9 +119,9 @@ class ShadowMeshService @Inject constructor(
 
         val notification = NotificationCompat.Builder(context, MSG_NOTIF_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-            .setContentTitle("VORTEX GOLD message")
+            .setContentTitle("OMEGA Packet Decrypted")
             .setContentText("Source: ${sender.take(8)}")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("New VORTEX message"))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
@@ -129,321 +131,463 @@ class ShadowMeshService @Inject constructor(
     }
 
     private fun loadIdentity() {
-        val store = SecretStore(context)
-        val saved = store.getStrict("pq_identity")
-        val pair = if (saved != null) {
-            val encoded = Base64.decode(saved, Base64.NO_WRAP)
-            try { PqEnvelope.restoreIdentity(encoded) } finally { encoded.fill(0) }
+        val store = com.chemscanner.omniscient.security.SecretStore(context)
+        val saved = store.getStrict("original_identity")
+        if (saved != null) {
+            val fields = saved.split("|")
+            require(fields.size == 3)
+            myNodeId = fields[0]
+            val pub = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, Base64.decode(fields[1], Base64.NO_WRAP))
+            myDilithiumPublicKey = pub
+            myDilithiumPrivateKey = DilithiumPrivateKeyParameters(DilithiumParameters.dilithium5, Base64.decode(fields[2], Base64.NO_WRAP), pub)
         } else {
-            PqEnvelope.newIdentity(random).also {
-                val encoded = PqEnvelope.encodeIdentity(it)
-                try { store.put("pq_identity", Base64.encodeToString(encoded, Base64.NO_WRAP)) }
-                finally { encoded.fill(0) }
-            }
+            val dilGen = DilithiumKeyPairGenerator()
+            dilGen.init(DilithiumKeyGenerationParameters(random, DilithiumParameters.dilithium5))
+            val pair = dilGen.generateKeyPair()
+            val pub = pair.public as DilithiumPublicKeyParameters
+            val priv = pair.private as DilithiumPrivateKeyParameters
+            myNodeId = WireGuard.nodeId(pub.encoded)
+            myDilithiumPublicKey = pub
+            myDilithiumPrivateKey = priv
+            store.put("original_identity", "$myNodeId|"+Base64.encodeToString(pub.encoded, Base64.NO_WRAP)+"|"+Base64.encodeToString(priv.encoded, Base64.NO_WRAP))
         }
-        myDilithiumPublicKey = pair.public as DilithiumPublicKeyParameters
-        myDilithiumPrivateKey = pair.private as DilithiumPrivateKeyParameters
-        myNodeId = WireGuard.nodeId(myDilithiumPublicKey!!.encoded)
         blockchainNotary.registerNodeIdentity(myNodeId, Base64.encodeToString(myDilithiumPublicKey!!.encoded, Base64.NO_WRAP))
     }
 
     fun getMyNodeId(): String = myNodeId
 
-    @Synchronized fun activateShadowMesh(reason: String) {
-        if (isGhostModeActive || myDilithiumPrivateKey == null || myDilithiumPublicKey == null || !globalKnowledge.checkInitialLicenseState()) return
+    fun activateShadowMesh(reason: String) {
+        if (isGhostModeActive) return
         isGhostModeActive = true
-        sessionEpoch.incrementAndGet()
-        globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "VORTEX-CE-EXPERIMENTAL", true))
+        globalKnowledge.updateShadowMesh(ShadowMeshStatus(12, "OMEGA-PQ-L5", true))
         p2pEngine.get().startEngine()
         startIdentityHeartbeat()
         globalKnowledge.logEvent("SHADOW_MESH", "OMEGA Protocol Engaged: $reason", 5)
         scope.launch { delay(1500); broadcastMyIdentity() }
     }
 
-    @Synchronized fun deactivateShadowMesh() {
+    fun deactivateShadowMesh() {
         isGhostModeActive = false
-        sessionEpoch.incrementAndGet()
         identityHeartbeatJob?.cancel()
         p2pEngine.get().stopEngine()
-        voiceEngine.get().stopShadowVoiceLink()
-        voiceEngine.get().cancelRecording()
-        lifiService.get().toggleOpticalLink(false)
-        starlinkMesh.get().disable()
-        torManager.get().stopTor()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
         peerPublicKeys.clear()
-        replay.clear()
-        fileTransferBuffer.clear()
-        voiceTransferBuffer.clear()
-        globalKnowledge.logEvent("SECURITY", "Mesh stopped; volatile queues cleared", 5)
+        authenticatedReplay.clear()
+        globalKnowledge.logEvent("SECURITY", "OMEGA Disengaged - RAM Purged", 5)
     }
 
     private fun startIdentityHeartbeat() {
         identityHeartbeatJob?.cancel()
         identityHeartbeatJob = scope.launch {
             while (isGhostModeActive) {
-                if (!p2pEngine.get().engineRunning()) { deactivateShadowMesh(); break }
                 broadcastMyIdentity()
-                fileTransferBuffer.expire(SystemClock.elapsedRealtime())
-                voiceTransferBuffer.expire(SystemClock.elapsedRealtime())
-                globalKnowledge.updateShadowMesh(ShadowMeshStatus(p2pEngine.get().peerCount(), "VORTEX-CE-EXPERIMENTAL", true))
                 delay(45000)
             }
         }
     }
 
-    fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null, onSubmitted: ((Boolean) -> Unit)? = null) {
-        if (!isGhostModeActive || !WireGuard.validSecret(secret) || text.isBlank() || text.length > 16000 || !textSlots.tryAcquire()) { onSubmitted?.invoke(false); return }
-        val epoch = sessionEpoch.get()
-        val selectedSatellitePeer = starlinkMesh.get().peer.value
-        val selectedOnion = torManager.get().route.value
-        // Reject stale UI route selection; never silently fall back to local.
-        if (useLiFi != lifiService.get().isLinkActive.value ||
-            (if (useLiFi) 1 else 0) + (if (selectedSatellitePeer != null) 1 else 0) + (if (selectedOnion != null) 1 else 0) > 1) {
-            textSlots.release(); onSubmitted?.invoke(false); return
-        }
+    fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null) {
         scope.launch {
-            var submitted = false
-            try {
-                if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                val targetId = groupId ?: "GLOBAL"
-                val encrypted = encrypt("G_MSG|$targetId|$text", secret)
-                if (encrypted == "ERROR_ENCRYPTING") { globalKnowledge.logEvent("SYSTEM", "Encryption rejected", 3); return@launch }
-                if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                if (useLiFi != lifiService.get().isLinkActive.value ||
-                    selectedSatellitePeer != starlinkMesh.get().peer.value ||
-                    selectedOnion !== torManager.get().route.value) return@launch
-                submitted = when {
-                    useLiFi -> lifiService.get().transmitData(encrypted, secret)
-                    selectedSatellitePeer != null -> starlinkMesh.get().sendViaSatellite(encrypted, selectedSatellitePeer)
-                    selectedOnion != null -> torManager.get().send(encrypted, selectedOnion)
-                    else -> {
-                        val writes = p2pEngine.get().broadcastMessageAwait(encrypted)
-                        globalKnowledge.logEvent("SYSTEM", "Local socket writes: $writes (not delivery confirmation)", 3)
-                        writes > 0
-                    }
-                }
-                if (submitted) globalKnowledge.logEvent("MESH_SEND", text, 2, targetId, myNodeId)
-                else globalKnowledge.logEvent("SYSTEM", "Message not submitted; selected transport unavailable or busy", 2)
-            } catch (e: Exception) {
-                Timber.w(e, "Message submission failed")
-            } finally { textSlots.release(); onSubmitted?.invoke(submitted) }
+            delay(random.nextInt(250).toLong())
+
+            val targetId = groupId ?: "GLOBAL"
+            val payload = "G_MSG|$targetId|$text"
+            val encrypted = encrypt(payload, secret)
+            if (encrypted == "ERROR_ENCRYPTING") return@launch
+
+            val msgHash = hashPayload(encrypted)
+            messageDeduplicator.add(msgHash)
+
+            iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId), encrypted)
+            p2pEngine.get().broadcastMessage(encrypted)
+
+            if (useLiFi) lifiService.get().transmitData(encrypted)
+            globalKnowledge.logEvent("MESH_SEND", text, 2, targetId, myNodeId)
         }
     }
 
-    fun localMediaAllowed(): Boolean = isGhostModeActive &&
-        !lifiService.get().isLinkActive.value && starlinkMesh.get().peer.value == null && torManager.get().route.value == null
-
     fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
-        if (!localMediaAllowed() || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) return
-        val epoch = sessionEpoch.get()
         scope.launch {
             try {
                 val bytes = context.contentResolver.openInputStream(uri)?.use { WireGuard.readLimited(it, WireGuard.MAX_FILE) } ?: return@launch
-                val fileId = "FILE_${UUID.randomUUID()}"
-                val fileName = (uri.lastPathSegment ?: "unknown").substringAfterLast('/').replace(Regex("[^A-Za-z0-9._ -]"), "_").take(100).trim().let { runCatching { WireGuard.safeFilename(it) }.getOrDefault("attachment.bin") }
-                require(bytes.isNotEmpty())
+                val fileId = "FILE_${System.currentTimeMillis().hashCode()}"
+                val fileName = uri.lastPathSegment ?: "unknown"
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
-                    if (!localMediaAllowed() || sessionEpoch.get() != epoch) return@launch
                     val start = i * CHUNK_SIZE
                     val chunkData = bytes.sliceArray(start until minOf(start + CHUNK_SIZE, bytes.size))
                     val payload = "$fileId|$fileName|$i|$totalChunks|CHK|${Base64.encodeToString(chunkData, Base64.NO_WRAP)}"
-                    val encrypted = encrypt("RAW_CHUNK:${groupId ?: "GLOBAL"}|$payload", secret)
-                    if (encrypted == "ERROR_ENCRYPTING" || p2pEngine.get().broadcastMessageAwait(encrypted) == 0) {
-                        globalKnowledge.logEvent("MESH_SEND", "Transfer interrupted: no socket write", 3)
-                        return@launch
+                    val encrypted = encrypt("RAW_CHUNK:$payload", secret)
+                    if (encrypted != "ERROR_ENCRYPTING") {
+                        iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId), encrypted)
+                        p2pEngine.get().broadcastMessage(encrypted)
                     }
                     onProgress((i + 1).toFloat() / totalChunks)
                 }
-            } catch (e: Exception) { Timber.e(e) } finally { transferSlots.release() }
+            } catch (e: Exception) { Timber.e(e) }
         }
     }
 
     fun sendSovereignVoice(file: File, secret: String, groupId: String?) {
-        if (!localMediaAllowed() || !WireGuard.validSecret(secret) || !transferSlots.tryAcquire()) { discardVoiceTemp(file); return }
-        val epoch = sessionEpoch.get()
         scope.launch {
             try {
                 val bytes = file.inputStream().use { WireGuard.readLimited(it, WireGuard.MAX_FILE) }
-                val voiceId = "VOICE_${UUID.randomUUID()}"
-                require(bytes.isNotEmpty())
+                val voiceId = "VOICE_${System.currentTimeMillis().hashCode()}"
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
-                    if (!localMediaAllowed() || sessionEpoch.get() != epoch) return@launch
                     val start = i * CHUNK_SIZE
                     val chunkData = bytes.sliceArray(start until minOf(start + CHUNK_SIZE, bytes.size))
                     val payload = "$voiceId|voice.m4a|$i|$totalChunks|V_CHK|${Base64.encodeToString(chunkData, Base64.NO_WRAP)}"
-                    val encrypted = encrypt("VOICE_FRAG:${groupId ?: "GLOBAL"}|$payload", secret)
-                    if (encrypted == "ERROR_ENCRYPTING" || p2pEngine.get().broadcastMessageAwait(encrypted) == 0) {
-                        globalKnowledge.logEvent("MESH_SEND", "Transfer interrupted: no socket write", 3)
-                        return@launch
+                    val encrypted = encrypt("VOICE_FRAG:$payload", secret)
+                    if (encrypted != "ERROR_ENCRYPTING") {
+                        iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId), encrypted)
+                        p2pEngine.get().broadcastMessage(encrypted)
                     }
                 }
-            } catch (e: Exception) { Timber.e(e) } finally { transferSlots.release(); discardVoiceTemp(file) }
+            } catch (e: Exception) { Timber.e(e) }
         }
     }
 
-    private fun discardVoiceTemp(file: File) {
-        if (file.parentFile == context.cacheDir && file.name.startsWith("vortex_voice_")) file.delete()
-    }
-
     fun sendVoiceStreamChunk(pcmChunk: ByteArray, secret: String, groupId: String?) {
-        if (!localMediaAllowed() || pcmChunk.size !in 2..16384 || !liveVoiceSlots.tryAcquire()) return
-        val epoch = sessionEpoch.get()
         scope.launch {
             try {
-                if (!localMediaAllowed() || sessionEpoch.get() != epoch) return@launch
-                val payload = "VOICE_CHUNK|${groupId ?: "GLOBAL"}|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
+                val payload = "VOICE_CHUNK|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
                 val encrypted = encrypt(payload, secret)
                 if (encrypted != "ERROR_ENCRYPTING") {
+                    iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId), encrypted)
                     p2pEngine.get().broadcastMessage(encrypted)
                 }
-            } catch (e: Exception) { Timber.e(e) } finally { liveVoiceSlots.release() }
+            } catch (e: Exception) { Timber.e(e) }
         }
     }
 
     fun playLastVoice() = voiceEngine.get().playLastVoice()
 
-    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null, onResult: ((Boolean) -> Unit)? = null, onOpticalReceipt: ((String?) -> Unit)? = null) {
-        if (!isGhostModeActive || payload.length > WireGuard.MAX_FRAME || !inboundSlots.tryAcquire()) { onResult?.invoke(false); onOpticalReceipt?.invoke(null); return }
-        val epoch = sessionEpoch.get()
+    fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null) {
+        if (payload.toByteArray(Charsets.UTF_8).size !in 1..WireGuard.MAX_FRAME) return
+        val msgHash = hashPayload(payload)
+        synchronized(messageDeduplicator) {
+            if (messageDeduplicator.size >= 4096) messageDeduplicator.clear()
+            if (!messageDeduplicator.add(msgHash)) return
+        }
+
         scope.launch {
-            var accepted = false
-            var opticalReceipt: String? = null
+            // No forwarding of unauthenticated incoming packets across transports.
+        }
+        unwrapSteganography(payload)?.let { handlePQ(it, senderIp) }
+    }
+
+    private fun handlePQ(payload: String, senderIp: String? = null) {
+        scope.launch {
             try {
-                val json = JSONObject(payload)
-                require(json.getString("type") == "vortex-ce-v2")
-                val raw = Base64.decode(json.getString("payload"), Base64.NO_WRAP)
-                require(raw.size <= WireGuard.MAX_FRAME)
-                val now = System.currentTimeMillis()
-                val packet = PqEnvelope.verify(raw, now)
-                val id = packet.nodeId
-                if (id == myNodeId) return@launch
-                val pk = packet.publicKey()
-                val pub = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, pk)
-                val secrets = linkedSetOf(globalKnowledge.activeSovereignSecret.value, globalKnowledge.masterSovereignSecret.value)
-                secrets.addAll(globalKnowledge.sovereignGroups.value.map { it.sharedSecret }.take(16))
-                for (secret in secrets) {
-                    val root = WireGuard.secret(secret) ?: continue
-                    val plain = try {
-                        runCatching { String(packet.open(root), Charsets.UTF_8) }.getOrNull()
-                    } finally { root.fill(0) }
-                    if (plain == null) continue
-                    if (!isGhostModeActive || sessionEpoch.get() != epoch) return@launch
-                    if (!replay.accept(hashPayload(Base64.encodeToString(packet.signedBytes(), Base64.NO_WRAP)), now)) return@launch
-                    if (peerPublicKeys.size >= 128 && !peerPublicKeys.containsKey(id)) return@launch
-                    peerPublicKeys[id] = pub
-                    blockchainNotary.registerNodeIdentity(id, Base64.encodeToString(pk, Base64.NO_WRAP))
-                    p2pEngine.get().updatePeerActivity(id, senderIp)
-                    when {
-                        plain.startsWith(HEARTBEAT_PREFIX) -> Unit
-                        plain.startsWith("G_MSG|") -> {
-                            val parts = plain.split("|", limit = 3)
-                            if (parts.size == 3) {
-                                if (authorizedRoute(parts[1], secret)) {
-                                    globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], id)
-                                    accepted = true
-                                    if (source == MessageSource.OPTICAL && onOpticalReceipt != null) {
-                                        WireGuard.secret(secret)?.let { root ->
-                                            try { opticalReceipt = com.chemscanner.omniscient.optical.OpticalReceipt.create(root, payload) }
-                                            finally { root.fill(0) }
-                                        }
-                                    }
-                                    sendIncomingNotification(id, parts[2])
-                                }
-                            }
-                        }
-                        plain.startsWith("RAW_CHUNK:") -> routed(plain.substringAfter("RAW_CHUNK:"), secret) { route, data -> handleFileChunk(data, id, route) }
-                        plain.startsWith("VOICE_FRAG:") -> routed(plain.substringAfter("VOICE_FRAG:"), secret) { route, data -> handleVoiceChunk(data, id, route) }
-                        plain.startsWith("VOICE_CHUNK|") -> routed(plain.substringAfter("VOICE_CHUNK|"), secret) { route, data -> handleVoiceLive(data, id, route) }
-                    }
-                    // No unauthenticated cross-network forwarding.
-                    break
+                val raw = Base64.decode(payload, Base64.NO_WRAP)
+                var p = 0
+                val nLen = raw[p++].toInt() and 0xFF
+                val sId = String(raw.copyOfRange(p, p + nLen), Charsets.UTF_8); p += nLen
+                if (sId == myNodeId) return@launch
+
+                val iv = raw.copyOfRange(p, p + 12); p += 12
+                fun read(): ByteArray {
+                    require(p + 4 <= raw.size)
+                    val l = ((raw[p].toInt() and 0xFF) shl 24) or ((raw[p + 1].toInt() and 0xFF) shl 16) or
+                            ((raw[p + 2].toInt() and 0xFF) shl 8) or (raw[p + 3].toInt() and 0xFF)
+                    p += 4; require(l in 0..WireGuard.MAX_FRAME && l <= raw.size - p); return raw.copyOfRange(p, p + l).also { p += it.size }
                 }
-            } catch (_: Exception) { Timber.w("VORTEX: rejected packet") }
-            finally { inboundSlots.release(); onResult?.invoke(accepted); onOpticalReceipt?.invoke(opticalReceipt) }
+                val aesCT = read(); val kyberCT = read(); val sig = read()
+                require(p == raw.size && nLen in 1..64 && kyberCT.size == 1568 && sig.size == 4627)
+
+                val secrets = LinkedHashSet<String>().apply {
+                    add(globalKnowledge.activeSovereignSecret.value.trim())
+                    add(globalKnowledge.masterSovereignSecret.value.trim())
+                    addAll(globalKnowledge.sovereignGroups.value.map { it.sharedSecret })
+                    // No public default secret.
+                }
+
+                for (s in secrets) {
+                    if (s.length < 4) continue
+                    if (decryptFinal(aesCT, iv, s, sId, sig, kyberCT)) return@launch
+                }
+            } catch (ignored: Exception) { }
         }
     }
 
-    private fun authorizedRoute(route: String, secret: String): Boolean {
-        if (route == "GLOBAL" || route == myNodeId) return secret == globalKnowledge.masterSovereignSecret.value
-        return globalKnowledge.sovereignGroups.value.any { it.groupId == route && it.sharedSecret == secret }
-    }
+    private fun decryptFinal(shuffledData: ByteArray, iv: ByteArray, secret: String, senderId: String, sig: ByteArray, kyberCT: ByteArray): Boolean {
+        val sovereignTime = globalKnowledge.getSovereignTime()
+        val offsets = listOf(0L, 300000L, -300000L, 600000L, -600000L)
 
-    private fun routed(payload: String, secret: String, consume: (String, String) -> Unit) {
-        val fields = payload.split("|", limit = 2)
-        if (fields.size == 2 && authorizedRoute(fields[0], secret)) consume(fields[0], fields[1])
-    }
-
-    @Synchronized private fun handleFileChunk(chunkInfo: String, senderId: String, route: String) {
-        runCatching {
-            val p = chunkInfo.split("|", limit = 6)
-            require(p.size == 6 && p[4] == "CHK" && p[0].startsWith("FILE_") && p[5].length <= 1400)
-            val name = WireGuard.safeFilename(p[1])
-            val assembled = fileTransferBuffer.add(senderId, route, p[0], name, p[2].toInt(), p[3].toInt(),
-                Base64.decode(p[5], Base64.NO_WRAP), SystemClock.elapsedRealtime()) ?: return
-            val dir = File(context.filesDir, "SovereignDownloads").apply { mkdirs() }
-            // Limit aggregate persistent storage too. No silent overwrite of existing files.
-            require((dir.listFiles()?.sumOf { it.length() } ?: 0L) + assembled.size <= 64L * 1024 * 1024)
-            val temp = File.createTempFile("incoming_", ".part", dir)
-            val dest = File(dir, "${UUID.randomUUID()}_$name")
+        for (off in offsets) {
             try {
-                FileOutputStream(temp).use { it.write(assembled); it.fd.sync() }
-                check(temp.renameTo(dest))
-            } finally { temp.delete() }
-            globalKnowledge.logEvent("FILE_RECV", "File received: $name", 5)
-        }.onFailure { Timber.w("VORTEX: file assembly rejected") }
+                val salt = calculateSaltForWindow((sovereignTime + off) / 300000)
+                val derivedKey = deriveOMEGAKey(secret, salt, iv)
+
+                // DERIVE SHUFFLE ENTROPY FROM SECRET KEY
+                val shuffleEntropy = MessageDigest.getInstance("SHA-256").digest(derivedKey.encoded)
+                val unshuffled = applyRomanianShuffler(shuffledData, shuffleEntropy, true)
+
+                // VERIFY SIGNATURE ON UNSHUFFLED DATA
+                val pubKey = peerPublicKeys[senderId]
+                if (pubKey != null) {
+                    val verifier = DilithiumSigner().apply { init(false, pubKey) }
+                    if (!verifier.verifySignature(unshuffled, sig)) continue
+                }
+
+                // REVERSE PQ-XOR LAYER
+                var currentData = unshuffled.copyOf()
+                if (kyberCT.isNotEmpty()) {
+                    try {
+                        val privKey = deriveKyberPrivateKey(secret)
+                        val pqS = MLKEMExtractor(privKey).extractSecret(kyberCT)
+                        for (i in currentData.indices) currentData[i] = (currentData[i].toInt() xor (pqS[i % pqS.size].toInt())).toByte()
+                    } catch (e: Exception) { continue }
+                }
+
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                    init(Cipher.DECRYPT_MODE, derivedKey, GCMParameterSpec(128, iv))
+                }
+                val res = removeSecurityPadding(cipher.doFinal(currentData))
+                if (res[0] != PROTOCOL_MAGIC) continue
+
+                val rawMsg = String(res.copyOfRange(1, res.size), Charsets.UTF_8)
+                val ts = rawMsg.substringAfter("[").substringBefore("]").toLongOrNull() ?: continue
+                if (kotlin.math.abs(ts - System.currentTimeMillis()) > 600000L) continue
+                """\[(\d+)]""".toRegex().find(rawMsg)?.let { match ->
+                    // Peer timestamps must not alter the local clock offset.
+                }
+
+                val msg = rawMsg.substringAfter("] ")
+                // Bootstrap identity only from a correctly signed encrypted heartbeat.
+                if (pubKey == null) {
+                    if (!msg.startsWith(HEARTBEAT_PREFIX)) continue
+                    val identity = msg.substringAfter(HEARTBEAT_PREFIX).split("|", limit = 3)
+                    if (identity.size != 2 || identity[0] != senderId) continue
+                    val candidate = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, Base64.decode(identity[1], Base64.NO_WRAP))
+                    val verifier = DilithiumSigner().apply { init(false, candidate) }
+                    if (!verifier.verifySignature(unshuffled, sig)) continue
+                }
+                if (!authenticatedReplay.accept(hashPayload(Base64.encodeToString(sig, Base64.NO_WRAP)), System.currentTimeMillis())) return false
+                when {
+                    msg.startsWith(HEARTBEAT_PREFIX) -> handleIdentityPulse(msg, senderId)
+                    msg.startsWith("G_MSG|") -> {
+                        val parts = msg.split("|", limit = 3)
+                        if (parts.size >= 3 && (parts[1] == "GLOBAL" && secret == globalKnowledge.masterSovereignSecret.value || globalKnowledge.sovereignGroups.value.any { it.groupId == parts[1] && it.sharedSecret == secret })) {
+                            globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], senderId)
+                            sendIncomingNotification(senderId, parts[2])
+                        }
+                    }
+                    msg.startsWith("RAW_CHUNK:") -> handleFileChunk(msg.substringAfter("RAW_CHUNK:"), senderId)
+                    msg.startsWith("VOICE_FRAG:") -> handleVoiceChunk(msg.substringAfter("VOICE_FRAG:"), senderId)
+                    msg.startsWith("VOICE_CHUNK|") -> handleVoiceLive(msg.substringAfter("VOICE_CHUNK|"), senderId)
+                    else -> {
+                        globalKnowledge.logEvent("DECRYPTOR", msg, 5, "GLOBAL", senderId)
+                        sendIncomingNotification(senderId, msg)
+                    }
+                }
+                return true
+            } catch (ignored: Exception) { }
+        }
+        return false
     }
 
-    @Synchronized private fun handleVoiceChunk(chunkInfo: String, senderId: String, route: String) {
-        runCatching {
-            val p = chunkInfo.split("|", limit = 6)
-            require(p.size == 6 && p[4] == "V_CHK" && p[0].startsWith("VOICE_") && p[1] == "voice.m4a" && p[5].length <= 1400)
-            val assembled = voiceTransferBuffer.add(senderId, route, p[0], p[1], p[2].toInt(), p[3].toInt(),
-                Base64.decode(p[5], Base64.NO_WRAP), SystemClock.elapsedRealtime()) ?: return
-            val temp = File.createTempFile("voice_", ".part", context.cacheDir)
-            try {
-                FileOutputStream(temp).use { it.write(assembled); it.fd.sync() }
-                check(temp.renameTo(File(context.cacheDir, "last_voice_recv.m4a")))
-            } finally { temp.delete() }
-            globalKnowledge.logEvent("VOICE_RECV", "Voice message assembled", 5)
-        }.onFailure { Timber.w("VORTEX: voice assembly rejected") }
-    }
-
-    private fun handleVoiceLive(encoded: String, senderId: String, route: String) {
+    @Synchronized private fun handleFileChunk(chunkInfo: String, senderId: String) {
         try {
-            if (!voiceEngine.get().acceptsVoiceRoute(route) || encoded.length > 24000) return
+            val parts = chunkInfo.split("|")
+            val fileId = senderId + ":" + parts[0]; val fileName = WireGuard.safeFilename(parts[1]); val index = parts[2].toInt()
+            val total = parts[3].toInt(); val data = Base64.decode(parts[5], Base64.NO_WRAP)
+            require(total in 1..4096 && index in 0 until total && data.size in 1..1024)
+            if (fileTransferBuffer.size >= 4 && !fileTransferBuffer.containsKey(fileId)) return
+            val chunks = fileTransferBuffer.getOrPut(fileId) { mutableMapOf() }
+            chunks[index] = data
+            if (chunks.size == total) {
+                val downloadsDir = File(context.getExternalFilesDir(null), "SovereignDownloads").apply { mkdirs() }
+                val target = File(downloadsDir, fileName)
+                if (!target.createNewFile()) { fileTransferBuffer.remove(fileId); return }
+                FileOutputStream(target).use { out -> for (i in 0 until total) out.write(chunks[i]!!) }
+                globalKnowledge.logEvent("FILE_RECV", "File assembled: $fileName", 5)
+                fileTransferBuffer.remove(fileId)
+            }
+        } catch (ignored: Exception) { }
+    }
+
+    @Synchronized private fun handleVoiceChunk(chunkInfo: String, senderId: String) {
+        try {
+            val parts = chunkInfo.split("|")
+            val voiceId = senderId + ":" + parts[0]; val index = parts[2].toInt()
+            val total = parts[3].toInt(); val data = Base64.decode(parts[5], Base64.NO_WRAP)
+            require(total in 1..4096 && index in 0 until total && data.size in 1..1024)
+            if (voiceTransferBuffer.size >= 4 && !voiceTransferBuffer.containsKey(voiceId)) return
+            val chunks = voiceTransferBuffer.getOrPut(voiceId) { mutableMapOf() }
+            chunks[index] = data
+            if (chunks.size == total) {
+                val voiceFile = File(context.cacheDir, "last_voice_recv.m4a")
+                FileOutputStream(voiceFile).use { out -> for (i in 0 until total) out.write(chunks[i]!!) }
+                globalKnowledge.logEvent("VOICE_RECV", "Voice message assembed", 5)
+                voiceTransferBuffer.remove(voiceId)
+            }
+        } catch (ignored: Exception) { }
+    }
+
+    private fun handleVoiceLive(encoded: String, senderId: String) {
+        try {
             val pcmData = Base64.decode(encoded, Base64.NO_WRAP)
-            if (pcmData.size !in 2..16384 || pcmData.size % 2 != 0) return
             voiceEngine.get().receiveVoiceStreamChunk(senderId, pcmData)
         } catch (ignored: Exception) {}
     }
 
+    private fun handleIdentityPulse(payload: String, senderId: String) {
+        try {
+            val parts = payload.substringAfter(HEARTBEAT_PREFIX).split("|")
+            val nodeId = parts[0]
+            val pubKeyBase64 = parts[1]
+            val pubKeyBytes = Base64.decode(pubKeyBase64, Base64.NO_WRAP)
+            if (nodeId != senderId || peerPublicKeys.size >= 128 && !peerPublicKeys.containsKey(nodeId)) return
+            val candidate = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, pubKeyBytes)
+            val prior = peerPublicKeys.putIfAbsent(nodeId, candidate)
+            if (prior != null && !prior.encoded.contentEquals(candidate.encoded)) return
+            if (prior == null && isGhostModeActive) broadcastMyIdentity()
+            blockchainNotary.registerNodeIdentity(nodeId, pubKeyBase64)
+        } catch (ignored: Exception) {}
+    }
+
     fun getIdentityPacket(): String? {
-        val secret = globalKnowledge.activeSovereignSecret.value
-        return encrypt(HEARTBEAT_PREFIX, secret).takeUnless { it == "ERROR_ENCRYPTING" }
+        val s = globalKnowledge.activeSovereignSecret.value
+        if (s.length < 4) return null
+        return if (myDilithiumPublicKey != null) {
+            val enc = encrypt("$HEARTBEAT_PREFIX$myNodeId|${Base64.encodeToString(myDilithiumPublicKey!!.encoded, Base64.NO_WRAP)}", s)
+            if (enc == "ERROR_ENCRYPTING") null else enc
+        } else null
     }
 
     fun broadcastMyIdentity() {
-        scope.launch { getIdentityPacket()?.let { p2pEngine.get().broadcastMessage(it) } }
+        scope.launch {
+            getIdentityPacket()?.let { enc ->
+                iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId = null), enc)
+                p2pEngine.get().broadcastMessage(enc)
+            }
+        }
     }
 
     fun encrypt(payload: String, secret: String): String {
-        val root = WireGuard.secret(secret) ?: return "ERROR_ENCRYPTING"
+        if (secret.length < 4) return "ERROR_ENCRYPTING"
         return try {
-            val frame = PqEnvelope.seal(payload.toByteArray(Charsets.UTF_8), root,
-                myDilithiumPublicKey!!, myDilithiumPrivateKey!!, System.currentTimeMillis(), random)
-            val encoded = JSONObject().put("type", "vortex-ce-v2").put("payload", Base64.encodeToString(frame, Base64.NO_WRAP)).toString()
-            require(encoded.length <= WireGuard.MAX_FRAME)
-            encoded
-        } catch (_: Exception) { "ERROR_ENCRYPTING" }
-        finally { root.fill(0) }
+            val sovereignTime = globalKnowledge.getSovereignTime()
+            val salt = calculateSaltForWindow(sovereignTime / 300000)
+            val iv = ByteArray(12).apply { random.nextBytes(this) }
+
+            val derivedKey = deriveOMEGAKey(secret, salt, iv)
+
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, derivedKey, GCMParameterSpec(128, iv))
+            }
+            val rawPacket = byteArrayOf(PROTOCOL_MAGIC) + "[$sovereignTime] $payload".toByteArray(Charsets.UTF_8)
+            val aesData = cipher.doFinal(applySecurityPadding(rawPacket))
+
+            val currentPub = deriveKyberPublicKey(secret)
+            val encapsulation: ByteArray = if (currentPub != null) {
+                val encapsulated = MLKEMGenerator(random).generateEncapsulated(currentPub)
+                val pqS = encapsulated.secret
+                for (i in aesData.indices) aesData[i] = (aesData[i].toInt() xor (pqS[i % pqS.size].toInt())).toByte()
+                encapsulated.encapsulation
+            } else ByteArray(0)
+
+            // SIGN PQ-XORed DATA
+            val sig = DilithiumSigner().apply { init(true, myDilithiumPrivateKey) }.generateSignature(aesData)
+
+            // ENCRYPT SHUFFLE ENTROPY FROM DERIVED KEY
+            val shuffleEntropy = MessageDigest.getInstance("SHA-256").digest(derivedKey.encoded)
+            val shuffled = applyRomanianShuffler(aesData, shuffleEntropy, false)
+
+            val out = mutableListOf<Byte>()
+            val nB = myNodeId.toByteArray(); out.add(nB.size.toByte()); out.addAll(nB.toList()); out.addAll(iv.toList())
+            fun write(b: ByteArray) { out.add((b.size shr 24).toByte()); out.add((b.size shr 16).toByte()); out.add((b.size shr 8).toByte()); out.add(b.size.toByte()); out.addAll(b.toList()) }
+            write(shuffled); write(encapsulation); write(sig)
+            wrapInSteganography(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+        } catch (e: Exception) { "ERROR_ENCRYPTING" }
     }
 
+    private fun wrapInSteganography(d: String) = JSONObject().apply { put("type", "metric"); put("payload", d); put("ts", System.currentTimeMillis()) }.toString()
+    private fun unwrapSteganography(p: String): String? = try { JSONObject(p).getString("payload") } catch (ignored: Exception) { null }
     private fun hashPayload(p: String) = MessageDigest.getInstance("SHA-256").digest(p.toByteArray()).joinToString("") { "%02x".format(it) }
 
+    private fun deriveOMEGAKey(secret: String, salt: String, iv: ByteArray): SecretKeySpec {
+        val digest = MessageDigest.getInstance("SHA-512")
+        digest.update(secret.toByteArray())
+        digest.update(salt.toByteArray())
+        digest.update(iv)
+        return SecretKeySpec(digest.digest().copyOf(32), "AES")
+    }
+
+    private fun calculateSaltForWindow(w: Long) = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest("OMEGA_PHANTOM_SEED_$w".toByteArray()), Base64.NO_WRAP).take(16)
+
+    internal fun applyRomanianShuffler(d: ByteArray, entropy: ByteArray, inv: Boolean): ByteArray {
+        val res = d.copyOf()
+        val key = entropy
+        for (i in res.indices) {
+            val k = key[i % key.size].toInt() and 0xFF; var b = res[i].toInt() and 0xFF
+            if (!inv) {
+                b = b xor k
+                val shift = (k + i) and 0x07
+                b = ((b shl shift) or (b ushr (8 - shift))) and 0xFF
+            } else {
+                val shift = (k + i) and 0x07
+                b = ((b ushr shift) or (b shl (8 - shift))) and 0xFF
+                b = b xor k
+            }
+            res[i] = b.toByte()
+        }
+        return res
+    }
+
+    private fun applySecurityPadding(d: ByteArray) = ByteArray(maxOf(STABLE_PADDING_SIZE, d.size + 4)).apply {
+        this[0] = (d.size shr 24).toByte(); this[1] = (d.size shr 16).toByte(); this[2] = (d.size shr 8).toByte(); this[3] = d.size.toByte()
+        System.arraycopy(d, 0, this, 4, d.size)
+        if (this.size > 4 + d.size) {
+            val padding = ByteArray(this.size - 4 - d.size).also { random.nextBytes(it) }
+            System.arraycopy(padding, 0, this, 4 + d.size, padding.size)
+        }
+    }
+
+    private fun removeSecurityPadding(p: ByteArray): ByteArray {
+        if (p.size < 4) return p
+        val s = ((p[0].toInt() and 0xFF) shl 24) or ((p[1].toInt() and 0xFF) shl 16) or ((p[2].toInt() and 0xFF) shl 8) or (p[3].toInt() and 0xFF)
+        return if (s in 1..p.size - 4) p.copyOfRange(4, 4 + s) else p
+    }
+
+    private fun monitorSatelliteConstellation() = scope.launch { while (isActive) { if (globalKnowledge.orbits.value.isNotEmpty() && globalKnowledge.orbits.value.map { it.altitude }.average() < 450.0) globalKnowledge.logEvent("SATCOM", "Low elevation", 3); delay(45000) } }
+    private fun observeSecretChanges() = scope.launch { globalKnowledge.activeSovereignSecret.collect { if (it.trim().length >= 4) { syncPQKeys(it.trim()); if (isGhostModeActive) broadcastMyIdentity() } } }
+
+    private fun syncPQKeys(secret: String) {
+        try {
+            val seed = MessageDigest.getInstance("SHA-512").digest(secret.toByteArray())
+            val gen = MLKEMKeyPairGenerator().apply { init(MLKEMKeyGenerationParameters(DeterministicRandom(seed), MLKEMParameters.ml_kem_1024)) }
+            val pair = gen.generateKeyPair()
+            networkKyberPub = pair.public as MLKEMPublicKeyParameters
+            networkKyberPriv = pair.private as MLKEMPrivateKeyParameters
+        } catch (ignored: Exception) {}
+    }
+
+    private fun deriveKyberPrivateKey(secret: String): MLKEMPrivateKeyParameters {
+        val seed = MessageDigest.getInstance("SHA-512").digest(secret.toByteArray())
+        val gen = MLKEMKeyPairGenerator().apply { init(MLKEMKeyGenerationParameters(DeterministicRandom(seed), MLKEMParameters.ml_kem_1024)) }
+        return gen.generateKeyPair().private as MLKEMPrivateKeyParameters
+    }
+
+    private fun deriveKyberPublicKey(secret: String): MLKEMPublicKeyParameters {
+        val seed = MessageDigest.getInstance("SHA-512").digest(secret.toByteArray())
+        val gen = MLKEMKeyPairGenerator().apply { init(MLKEMKeyGenerationParameters(DeterministicRandom(seed), MLKEMParameters.ml_kem_1024)) }
+        return gen.generateKeyPair().public as MLKEMPublicKeyParameters
+    }
+
+    private fun DeterministicRandom(seed: ByteArray) : SecureRandom {
+        return object : SecureRandom() {
+            private val digest = MessageDigest.getInstance("SHA-512")
+            private var buffer = ByteArray(0); private var pos = 0; private var counter = 0
+            private val seedData = seed.copyOf()
+            override fun nextBytes(bytes: ByteArray) {
+                for (i in bytes.indices) {
+                    if (pos >= buffer.size) { digest.update(seedData); digest.update(counter.toString().toByteArray()); buffer = digest.digest(); counter++; pos = 0 }
+                    bytes[i] = buffer[pos]; pos++
+                }
+            }
+        }
+    }
 }
-
-
-

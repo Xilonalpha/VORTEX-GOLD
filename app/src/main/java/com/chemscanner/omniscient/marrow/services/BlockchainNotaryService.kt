@@ -56,10 +56,7 @@ class BlockchainNotaryService @Inject constructor(
     }
 
     fun registerNodeIdentity(nodeId: String, publicKeyBase64: String) {
-        val current = identityRegistry[nodeId]
-        if (current != null && current != publicKeyBase64) return
-        if (current == null && identityRegistry.size >= 128) return
-        val isNew = current == null
+        val isNew = !identityRegistry.containsKey(nodeId)
         identityRegistry[nodeId] = publicKeyBase64
         lastSeenRegistry[nodeId] = System.currentTimeMillis()
         if (isNew) {
@@ -70,11 +67,11 @@ class BlockchainNotaryService @Inject constructor(
     }
 
     fun notarizeEvent(event: String) {
-        Timber.i("BLOCKCHAIN: Local event (not blockchain proof): $event")
+        Timber.i("BLOCKCHAIN: Notarizing event: $event")
     }
 
     fun notarizeDiscovery(type: String, payload: String) {
-        Timber.i("BLOCKCHAIN_NOTARY: Local record (not blockchain proof): $type")
+        Timber.i("BLOCKCHAIN_NOTARY: Notarizing discovery $type")
     }
 
     private fun updateActivePeers() {

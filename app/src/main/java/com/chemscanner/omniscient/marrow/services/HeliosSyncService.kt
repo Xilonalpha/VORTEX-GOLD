@@ -41,7 +41,7 @@ class HeliosSyncService @Inject constructor(
     private var lastLux = 0f
     private var isEnvironmentActive = false
 
-    private val database: FirebaseDatabase? = null // Disabled pending authenticated deployment
+    private val database = runCatching { FirebaseDatabase.getInstance() }.getOrNull()
     private val heliosFlux = database?.getReference("marrow_helios_flux")
 
     init {
@@ -54,6 +54,11 @@ class HeliosSyncService @Inject constructor(
 
     fun initiateHeliosLink(active: Boolean) {
         isHeliosActive = active
+        if (active && heliosFlux == null) {
+            isHeliosActive = false
+            globalKnowledge.logEvent("HELIOS", "Helios backend unavailable; local P2P unaffected.", 2)
+            return
+        }
         if (active) {
             sensorManager?.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_NORMAL)
             globalKnowledge.logEvent("HELIOS", "Natural Helios Link Active. Synchronizing with ambient entropy.", 5)
@@ -91,7 +96,7 @@ class HeliosSyncService @Inject constructor(
                     globalKnowledge.logEvent("HELIOS", "Packet consumed from Galactic Ledger via Light Sync.", 4)
                 }
                 shadowMesh.get().decryptAndHandle(encryptedData)
-                heliosFlux?.child(packetKey)?.removeValue()
+                // Do not delete shared records before authenticated acceptance.
             }
         }
     }
