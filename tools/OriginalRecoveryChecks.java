@@ -1,4 +1,5 @@
 import com.chemscanner.omniscient.security.WireGuard;
+import com.chemscanner.omniscient.security.OriginalOmegaCodec;
 import com.chemscanner.omniscient.security.SignedLicense;
 import org.bouncycastle.pqc.crypto.crystals.dilithium.*;
 import org.bouncycastle.pqc.crypto.mlkem.*;
@@ -46,6 +47,20 @@ public final class OriginalRecoveryChecks {
         MLKEMKeyPairGenerator kem=new MLKEMKeyPairGenerator(); kem.init(new MLKEMKeyGenerationParameters(random,MLKEMParameters.ml_kem_1024));
         var kp=kem.generateKeyPair(); var encapsulation=new MLKEMGenerator(random).generateEncapsulated((MLKEMPublicKeyParameters)kp.getPublic());
         check(encapsulation.getEncapsulation().length==1568);check(Arrays.equals(encapsulation.getSecret(),new MLKEMExtractor((MLKEMPrivateKeyParameters)kp.getPrivate()).extractSecret(encapsulation.getEncapsulation())));
+        for(int i=0;i<32;i++) {
+            byte[] entropy=new byte[32]; random.nextBytes(entropy);
+            check(Arrays.equals(payload,OriginalOmegaCodec.shuffle(OriginalOmegaCodec.shuffle(payload,entropy,false),entropy,true)));
+        }
+        for(int n:new int[]{1,16,1024,8187,8192,65536}) {
+            byte[] raw=new byte[n]; random.nextBytes(raw);
+            byte[] padded=OriginalOmegaCodec.pad(raw,8192,random);
+            check(padded.length==Math.max(8192,n+4));
+            check(Arrays.equals(raw,OriginalOmegaCodec.unpad(padded)));
+            check(!Arrays.equals(padded,OriginalOmegaCodec.pad(raw,8192,random)) || n+4>=8192);
+        }
+        for(byte[] malformed:new byte[][]{new byte[4],new byte[5],new byte[]{127,127,127,127,0}}) {
+            try {OriginalOmegaCodec.unpad(malformed); throw new AssertionError("invalid padding accepted");} catch(IllegalArgumentException ex) {checks++;}
+        }
         System.out.println("R03 checks passed: "+checks+" (JVM, actual BC 1.80; no Android runtime)");
     }
 }

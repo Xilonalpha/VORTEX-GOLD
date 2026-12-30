@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import com.chemscanner.omniscient.security.WireGuard
+import com.chemscanner.omniscient.security.OriginalOmegaCodec
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -159,7 +160,7 @@ class ShadowMeshService @Inject constructor(
     fun activateShadowMesh(reason: String) {
         if (isGhostModeActive) return
         isGhostModeActive = true
-        globalKnowledge.updateShadowMesh(ShadowMeshStatus(12, "OMEGA-PQ-L5", true))
+        globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OMEGA-PQ-L5", true))
         p2pEngine.get().startEngine()
         startIdentityHeartbeat()
         globalKnowledge.logEvent("SHADOW_MESH", "OMEGA Protocol Engaged: $reason", 5)
@@ -211,7 +212,8 @@ class ShadowMeshService @Inject constructor(
             try {
                 val bytes = context.contentResolver.openInputStream(uri)?.use { WireGuard.readLimited(it, WireGuard.MAX_FILE) } ?: return@launch
                 val fileId = "FILE_${System.currentTimeMillis().hashCode()}"
-                val fileName = uri.lastPathSegment ?: "unknown"
+                val displayName = context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                val fileName = runCatching { WireGuard.safeFilename(displayName ?: "file.bin") }.getOrElse { "file_${System.currentTimeMillis()}.bin" }
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
                     val start = i * CHUNK_SIZE
@@ -305,7 +307,10 @@ class ShadowMeshService @Inject constructor(
 
                 for (s in secrets) {
                     if (s.length < 4) continue
-                    if (decryptFinal(aesCT, iv, s, sId, sig, kyberCT)) return@launch
+                    if (decryptFinal(aesCT, iv, s, sId, sig, kyberCT)) {
+                        if (senderIp != null) p2pEngine.get().updatePeerActivity(sId, senderIp)
+                        return@launch
+                    }
                 }
             } catch (ignored: Exception) { }
         }
@@ -369,7 +374,7 @@ class ShadowMeshService @Inject constructor(
                     msg.startsWith(HEARTBEAT_PREFIX) -> handleIdentityPulse(msg, senderId)
                     msg.startsWith("G_MSG|") -> {
                         val parts = msg.split("|", limit = 3)
-                        if (parts.size >= 3 && (parts[1] == "GLOBAL" && secret == globalKnowledge.masterSovereignSecret.value || globalKnowledge.sovereignGroups.value.any { it.groupId == parts[1] && it.sharedSecret == secret })) {
+                        if (parts.size >= 3 && ((parts[1] == "GLOBAL" || parts[1] == myNodeId) && secret == globalKnowledge.masterSovereignSecret.value || globalKnowledge.sovereignGroups.value.any { it.groupId == parts[1] && it.sharedSecret == secret })) {
                             globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], senderId)
                             sendIncomingNotification(senderId, parts[2])
                         }
@@ -518,39 +523,12 @@ class ShadowMeshService @Inject constructor(
 
     private fun calculateSaltForWindow(w: Long) = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest("OMEGA_PHANTOM_SEED_$w".toByteArray()), Base64.NO_WRAP).take(16)
 
-    internal fun applyRomanianShuffler(d: ByteArray, entropy: ByteArray, inv: Boolean): ByteArray {
-        val res = d.copyOf()
-        val key = entropy
-        for (i in res.indices) {
-            val k = key[i % key.size].toInt() and 0xFF; var b = res[i].toInt() and 0xFF
-            if (!inv) {
-                b = b xor k
-                val shift = (k + i) and 0x07
-                b = ((b shl shift) or (b ushr (8 - shift))) and 0xFF
-            } else {
-                val shift = (k + i) and 0x07
-                b = ((b ushr shift) or (b shl (8 - shift))) and 0xFF
-                b = b xor k
-            }
-            res[i] = b.toByte()
-        }
-        return res
-    }
+    internal fun applyRomanianShuffler(d: ByteArray, entropy: ByteArray, inv: Boolean): ByteArray =
+        OriginalOmegaCodec.shuffle(d, entropy, inv)
 
-    private fun applySecurityPadding(d: ByteArray) = ByteArray(maxOf(STABLE_PADDING_SIZE, d.size + 4)).apply {
-        this[0] = (d.size shr 24).toByte(); this[1] = (d.size shr 16).toByte(); this[2] = (d.size shr 8).toByte(); this[3] = d.size.toByte()
-        System.arraycopy(d, 0, this, 4, d.size)
-        if (this.size > 4 + d.size) {
-            val padding = ByteArray(this.size - 4 - d.size).also { random.nextBytes(it) }
-            System.arraycopy(padding, 0, this, 4 + d.size, padding.size)
-        }
-    }
+    private fun applySecurityPadding(d: ByteArray) = OriginalOmegaCodec.pad(d, STABLE_PADDING_SIZE, random)
 
-    private fun removeSecurityPadding(p: ByteArray): ByteArray {
-        if (p.size < 4) return p
-        val s = ((p[0].toInt() and 0xFF) shl 24) or ((p[1].toInt() and 0xFF) shl 16) or ((p[2].toInt() and 0xFF) shl 8) or (p[3].toInt() and 0xFF)
-        return if (s in 1..p.size - 4) p.copyOfRange(4, 4 + s) else p
-    }
+    private fun removeSecurityPadding(p: ByteArray) = OriginalOmegaCodec.unpad(p)
 
     private fun monitorSatelliteConstellation() = scope.launch { while (isActive) { if (globalKnowledge.orbits.value.isNotEmpty() && globalKnowledge.orbits.value.map { it.altitude }.average() < 450.0) globalKnowledge.logEvent("SATCOM", "Low elevation", 3); delay(45000) } }
     private fun observeSecretChanges() = scope.launch { globalKnowledge.activeSovereignSecret.collect { if (it.trim().length >= 4) { syncPQKeys(it.trim()); if (isGhostModeActive) broadcastMyIdentity() } } }

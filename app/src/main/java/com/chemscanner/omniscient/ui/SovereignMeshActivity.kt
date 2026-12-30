@@ -235,6 +235,11 @@ fun SovereignMeshScreen(
         }
     }
 
+    val liveVoicePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && sovereignSecret.length >= 4) voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
+        else Toast.makeText(context, "Microphone unavailable", Toast.LENGTH_SHORT).show()
+    }
+
     val vpnLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -247,13 +252,6 @@ fun SovereignMeshScreen(
         }
     }
 
-    var iotConnected by remember { mutableStateOf(iotBridge.isConnected()) }
-    LaunchedEffect(Unit) {
-        while(true) {
-            iotConnected = iotBridge.isConnected()
-            kotlinx.coroutines.delay(5000)
-        }
-    }
 
     val fileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -339,10 +337,10 @@ fun SovereignMeshScreen(
                     title = { 
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("SOVEREIGN MESH v13.1", color = Color.Cyan, fontSize = 15.sp, fontWeight = FontWeight.Black)
-                            val displayStatus = if (meshStatus.isDarkRelayActive && iotConnected) {
-                                "PQ-ACTIVE | NODES: ${meshStatus.ghostNodes} | ID: ${myId.take(8)}"
-                            } else "SEARCHING SIGNAL..."
-                            Text(displayStatus, color = if(meshStatus.isDarkRelayActive && iotConnected) Color.Green else Color.Red, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            val displayStatus = if (meshStatus.isDarkRelayActive) {
+                                "P2P ON | PEERS: ${knownPeers.count { it != myId }} | ID: ${myId.take(8)}"
+                            } else "P2P OFF"
+                            Text(displayStatus, color = if(meshStatus.isDarkRelayActive) Color.Green else Color.Red, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                         }
                     },
                     navigationIcon = {
@@ -359,7 +357,8 @@ fun SovereignMeshScreen(
                         IconButton(onClick = {
                             if (!shadowLinkActive) {
                                 if (sovereignSecret.length >= 4) {
-                                    voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
+                                    else liveVoicePermission.launch(Manifest.permission.RECORD_AUDIO)
                                 } else {
                                     Toast.makeText(context, "XILON KEY REQUIRED", Toast.LENGTH_SHORT).show()
                                 }
