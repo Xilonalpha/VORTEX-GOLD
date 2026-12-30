@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
-$v = '8.10.2'
-$expected = '31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26'
+$v = '8.11.1'
+$expected = 'f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6'
 $homeDir = if ($env:GRADLE_USER_HOME) {$env:GRADLE_USER_HOME} else {Join-Path $HOME '.gradle'}
 $cache = Join-Path $homeDir 'vortex-bootstrap'
 New-Item -ItemType Directory -Force $cache | Out-Null

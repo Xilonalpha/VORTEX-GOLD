@@ -61,6 +61,7 @@ import com.chemscanner.omniscient.marrow.repository.SystemEvent
 import com.chemscanner.omniscient.marrow.repository.SovereignGroup
 import com.chemscanner.omniscient.marrow.services.*
 import com.chemscanner.omniscient.transport.NearbyRoute
+import com.chemscanner.omniscient.transport.NtnPolicy
 import dagger.hilt.android.AndroidEntryPoint
 import java.text.SimpleDateFormat
 import java.util.*
@@ -86,9 +87,9 @@ class SovereignMeshActivity : ComponentActivity() {
     private val pickerTimeout=Runnable{if(pickingNearbyFile){pickingNearbyFile=false;shadowMesh.nearby.stop()}}
     fun beginNearbyPicker(){pickingNearbyFile=true;pickerHandler.removeCallbacks(pickerTimeout);pickerHandler.postDelayed(pickerTimeout,120000)}
     fun finishNearbyPicker(){pickingNearbyFile=false;pickerHandler.removeCallbacks(pickerTimeout)}
-    override fun onDestroy(){finishNearbyPicker();shadowMesh.nearby.stop();super.onDestroy()}
+    override fun onDestroy(){finishNearbyPicker();shadowMesh.nearby.stop();shadowMesh.resumeLocalDiscovery();super.onDestroy()}
     override fun onStop() {
-        if(!pickingNearbyFile)shadowMesh.nearby.stop()
+        if(!pickingNearbyFile && shadowMesh.nearby.status.value.route !in listOf(NearbyRoute.SATELLITE,NearbyRoute.INTERNET_TEST))shadowMesh.nearby.stop()
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         directCalls.hangup()
@@ -207,7 +208,11 @@ fun SovereignMeshScreen(
     val meshStatus by globalKnowledge.shadowMeshStatus.collectAsState()
     val nearbyStatus by shadowMesh.nearby.status.collectAsState()
     val originalRoute = nearbyStatus.route == NearbyRoute.ORIGINAL
-    val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || nearbyStatus.route == NearbyRoute.SATELLITE
+    val ntnRoute = nearbyStatus.route==NearbyRoute.SATELLITE || nearbyStatus.route==NearbyRoute.INTERNET_TEST
+    val ntnQueued by shadowMesh.ntnQueued.collectAsState()
+    val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || ntnRoute || nearbyStatus.route==NearbyRoute.SATELLITE_MULTICAST
+    var consentRoute by remember { mutableStateOf<NearbyRoute?>(null) }
+    var allowCharged by remember { mutableStateOf(false) }
     var pendingRoute by remember { mutableStateOf(NearbyRoute.ORIGINAL) }
     var sendingNearby by remember { mutableStateOf(false) }
     val bluetoothEnable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -249,11 +254,9 @@ fun SovereignMeshScreen(
         else Toast.makeText(context, "Nearby permissions denied", Toast.LENGTH_SHORT).show()
     }
     fun selectRoute(route: NearbyRoute) {
-        if (route == NearbyRoute.ORIGINAL) { shadowMesh.nearby.stop(); return }
-        if(route==NearbyRoute.SATELLITE&&!shadowMesh.nearby.satelliteAvailable()){
-            Toast.makeText(context,"No compatible Android satellite IP network; current route retained",Toast.LENGTH_LONG).show()
-            return
-        }
+        if (route == NearbyRoute.ORIGINAL) { shadowMesh.nearby.stop();shadowMesh.resumeLocalDiscovery(); return }
+        if(route==NearbyRoute.SATELLITE||route==NearbyRoute.INTERNET_TEST){allowCharged=false;consentRoute=route;return}
+        if(route==NearbyRoute.SATELLITE_MULTICAST)shadowMesh.pauseLocalDiscovery() else shadowMesh.resumeLocalDiscovery()
         if (!meshStatus.isDarkRelayActive) shadowMesh.activateShadowMesh("NEARBY")
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
@@ -369,6 +372,27 @@ fun SovereignMeshScreen(
         if (sovereignSecret != activeSecret && (activeGroupId == null || !activeGroupId!!.startsWith("GRP_"))) {
             globalKnowledge.updateSovereignSecret(sovereignSecret)
         }
+    }
+
+    consentRoute?.let{chosen->
+        AlertDialog(onDismissRequest={consentRoute=null},
+            title={Text("NTN / Internet test transport")},
+            text={Column{
+                Text("Uses the existing free public EMQX test broker with TLS and encrypted VORTEX packets. Both phones must choose NTN or Internet test and use the same strong random room secret. Do not send sensitive data. Broker sees connection metadata; no production guarantee.")
+                Spacer(Modifier.height(8.dp))
+                Text(shadowMesh.nearby.satelliteDiagnostic(),fontSize=12.sp)
+                Text("Default: only Android unmetered, non-roaming networks. Operator access and zero charges are not guaranteed.")
+                Row(verticalAlignment=Alignment.CenterVertically){Checkbox(checked=allowCharged,onCheckedChange={allowCharged=it});Text("Allow metered / roaming data (operator may charge)")}
+            }},
+            confirmButton={TextButton(onClick={
+                consentRoute=null
+                if(!meshStatus.isDarkRelayActive)shadowMesh.activateShadowMesh("NTN_TEST")
+                shadowMesh.pauseLocalDiscovery()
+                lifiService.toggleOpticalLink(false);voiceEngine.stopShadowVoiceLink()
+                shadowMesh.nearby.start(chosen,allowCharged)
+            }){Text("Start test")}},
+            dismissButton={TextButton(onClick={consentRoute=null}){Text("Cancel")}}
+        )
     }
 
     if (showCreateGroup) {
@@ -499,7 +523,9 @@ fun SovereignMeshScreen(
                     NearbyRoute.BLE -> "Bluetooth BLE"
                     NearbyRoute.ACOUSTIC -> "Acoustic"
                     NearbyRoute.OPTICAL -> "QR optical"
-                    NearbyRoute.SATELLITE -> "Satellite IP"
+                    NearbyRoute.SATELLITE -> "NTN / Satellite test"
+                    NearbyRoute.INTERNET_TEST -> "Internet peer test"
+                    NearbyRoute.SATELLITE_MULTICAST -> "Satellite multicast (legacy)"
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
                     Box(Modifier.weight(1f)){
@@ -508,7 +534,7 @@ fun SovereignMeshScreen(
                         }
                         DropdownMenu(expanded=routeMenu,onDismissRequest={routeMenu=false}){
                             NearbyRoute.values().forEach{route->
-                                DropdownMenuItem(text={Text(routeName(route)+(if(route==NearbyRoute.SATELLITE&&!shadowMesh.nearby.satelliteAvailable())" (unavailable)" else ""))},
+                                DropdownMenuItem(text={Text(routeName(route)+(if(route==NearbyRoute.SATELLITE&&!shadowMesh.nearby.satelliteAvailable())" (waiting for network)" else ""))},
                                     onClick={routeMenu=false;selectRoute(route)})
                             }
                         }
@@ -530,7 +556,8 @@ fun SovereignMeshScreen(
                         }
                     }
                     if (nearbyStatus.route == NearbyRoute.OPTICAL) OpticalPanel(shadowMesh.nearby)
-                    Text(if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
+                    if(ntnRoute)Text("Queued: $ntnQueued • max 512 UTF-8 bytes • 24h sealed queue • public test relay",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
+                    Text(if(ntnRoute)"Experimental test only • explicit authorized network • receipt required" else if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
                         color = Color.Gray, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 }
 
@@ -670,7 +697,15 @@ fun SovereignMeshScreen(
                             IconButton(
                                 onClick = {
                                     if (messageText.isNotBlank() && sovereignSecret.isNotBlank()) {
-                                        if (individualPeer!=null) {
+                                        if (ntnRoute && individualPeer==null) {
+                                            val attempted=messageText
+                                            sendingNearby=true
+                                            shadowMesh.enqueueNtnText(attempted,sovereignSecret,activeGroupId){ok->
+                                                sendingNearby=false
+                                                if(ok&&messageText==attempted)messageText=""
+                                                Toast.makeText(context,if(ok)"Queued securely; not delivered yet" else "Queue full, text too long or strong room secret required",Toast.LENGTH_LONG).show()
+                                            }
+                                        } else if (individualPeer!=null) {
                                             val attempted=messageText
                                             sendingNearby=true
                                             shadowMesh.sendIndividualText(attempted,individualPeer,sovereignSecret){ok->
@@ -692,7 +727,7 @@ fun SovereignMeshScreen(
                                         }
                                     }
                                 },
-                                enabled = sovereignSecret.length >= 4 && !sendingNearby && (originalRoute || nearbyStatus.ready)
+                                enabled = !sendingNearby && (if(ntnRoute) individualPeer==null && sovereignSecret.length>=16 && messageText.toByteArray(Charsets.UTF_8).size<=NtnPolicy.MAX_TEXT else sovereignSecret.length >= 4 && (originalRoute || nearbyStatus.ready))
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (sovereignSecret.length >= 4) Color.Cyan else Color.Gray)
                             }

@@ -13,6 +13,10 @@ import com.chemscanner.omniscient.security.NearbyReceipt
 import com.chemscanner.omniscient.security.NearbyTransfers
 import com.chemscanner.omniscient.transport.NearbyTransportHub
 import com.chemscanner.omniscient.transport.NearbyRoute
+import com.chemscanner.omniscient.transport.NtnStore
+import com.chemscanner.omniscient.transport.NtnPolicy
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.withLock
 import android.content.Intent
@@ -81,7 +85,16 @@ class ShadowMeshService @Inject constructor(
     private val receiptCache = LinkedHashMap<String,SavedReceipt>()
     private val transferReceiver = NearbyTransfers()
     private val incomingQueue = Channel<Incoming>(32)
-    val nearby = NearbyTransportHub(context) { batch ->
+    private val ntnStore=NtnStore(context)
+    private val _ntnQueued=MutableStateFlow(0)
+    val ntnQueued=_ntnQueued.asStateFlow()
+    private fun ntnRoom():Pair<String,String>{
+        val group=globalKnowledge.activeGroupId.value
+        if(group!=null&&!group.startsWith("GRP_"))return "GLOBAL" to ""
+        return (group?:"GLOBAL") to globalKnowledge.activeSovereignSecret.value
+    }
+    private fun isNtn(route:NearbyRoute)=route==NearbyRoute.SATELLITE||route==NearbyRoute.INTERNET_TEST
+    val nearby = NearbyTransportHub(context,::ntnRoom) { batch ->
         if (!isGhostModeActive) null else try {
             val frames = NearbyFrames.decode(batch)
             val reply = CompletableDeferred<ByteArray?>()
@@ -170,6 +183,8 @@ class ShadowMeshService @Inject constructor(
         Security.removeProvider("BC")
         Security.addProvider(BouncyCastleProvider())
         loadIdentity()
+        scope.launch { runCatching { ntnStore.received(System.currentTimeMillis()).forEach { globalKnowledge.logEvent("DECRYPTOR",it.text,5,it.target,it.sender) } } }
+        scope.launch { ntnDrainLoop() }
         scope.launch {
             for (item in incomingQueue) {
                 if (!isGhostModeActive) {item.receipt?.complete(null);continue}
@@ -259,12 +274,14 @@ class ShadowMeshService @Inject constructor(
         if (isGhostModeActive) return
         isGhostModeActive = true
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OMEGA-PQ-L5", true))
-        p2pEngine.get().startEngine()
+        if(!isNtn(nearby.status.value.route))p2pEngine.get().startEngine()
         startIdentityHeartbeat()
         globalKnowledge.logEvent("SHADOW_MESH", "OMEGA Protocol Engaged: $reason", 5)
         scope.launch { delay(1500); broadcastMyIdentity() }
     }
 
+    fun pauseLocalDiscovery(){p2pEngine.get().stopEngine();iotBridge.get().disableGrid()}
+    fun resumeLocalDiscovery(){if(isGhostModeActive)p2pEngine.get().startEngine()}
     fun deactivateShadowMesh() {
         isGhostModeActive = false
         nearby.stop()
@@ -317,11 +334,12 @@ class ShadowMeshService @Inject constructor(
 
     private suspend fun reliableSend(payload:String,secret:String,route:NearbyRoute):Boolean {
         if(!isGhostModeActive || route==NearbyRoute.ORIGINAL || nearby.status.value.route!=route || secret.length<4)return false
-        val identity=getIdentityPacket(secret) ?: return false
-        val message=encrypt(payload,secret)
+        val compact=isNtn(route)
+        val identity=getIdentityPacket(secret,compact) ?: return false
+        val message=encrypt(payload,secret,compact)
         if(message=="ERROR_ENCRYPTING")return false
         val batch=NearbyFrames.encodeReliable(identity.toByteArray(Charsets.UTF_8),message.toByteArray(Charsets.UTF_8))
-        repeat(2){
+        repeat(if(compact)1 else 2){
             if(!isGhostModeActive || nearby.status.value.route!=route)return false
             val tag=nearby.send(route,batch)
             if(NearbyReceipt.matches(secret,batch,tag))return true
@@ -347,6 +365,42 @@ class ShadowMeshService @Inject constructor(
             receiptCache[id]=SavedReceipt(tag.copyOf(),now)
         }
         return tag
+    }
+
+    /** Enqueue is not a delivery receipt. Retried requests regenerate time-limited OMEGA envelopes
+     * with the same signed message UUID; receiver durably deduplicates before responding. */
+    fun enqueueNtnText(text:String,secret:String,groupId:String?,done:(Boolean)->Unit){
+        scope.launch{
+            val ok=runCatching{
+                val target=groupId?:"GLOBAL"
+                isGhostModeActive&&isNtn(nearby.status.value.route)&&ntnRoom()==(target to secret)&&
+                    ntnStore.enqueue(target,secret,text,System.currentTimeMillis())
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main){done(ok)}
+        }
+    }
+    private suspend fun ntnDrainLoop(){
+        while(currentCoroutineContext().isActive){
+            try{
+                val (target,secret)=ntnRoom()
+                val list=ntnStore.pending(target,secret,System.currentTimeMillis())
+                _ntnQueued.value=list.size
+                val route=nearby.status.value.route
+                if(isGhostModeActive&&isNtn(route)&&nearby.status.value.ready&&list.isNotEmpty()){
+                    val e=list.first()
+                    val sent=nearbySendLock.withLock{
+                        if(ntnRoom()!=(target to secret))false else reliableSend("G_NTN|${e.target}|${e.id}|${e.text}",secret,route)
+                    }
+                    if(sent){
+                        ntnStore.complete(e.id,System.currentTimeMillis())
+                        globalKnowledge.logEvent("MESH_SEND_ACK",e.text,2,e.target,myNodeId)
+                        _ntnQueued.value=(list.size-1).coerceAtLeast(0)
+                    }
+                    delay(60000)
+                }else delay(3000)
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){delay(10000)}
+        }
     }
 
     fun sendNearbyText(text: String, secret: String, groupId: String?, route: NearbyRoute, done: (Boolean) -> Unit) {
@@ -565,7 +619,7 @@ class ShadowMeshService @Inject constructor(
 
                 val msg = rawMsg.substringAfter("] ")
                 if(nearbyRole==1 && !msg.startsWith(HEARTBEAT_PREFIX))return false
-                if(nearbyRole==2 && !(msg.startsWith("G_MSG|") || msg.startsWith("N5_CHUNK|")))return false
+                if(nearbyRole==2 && !(msg.startsWith("G_MSG|") || msg.startsWith("N5_CHUNK|") || msg.startsWith("G_NTN|")))return false
                 // Bootstrap identity only from a correctly signed encrypted heartbeat.
                 if (pubKey == null) {
                     if (!msg.startsWith(HEARTBEAT_PREFIX)) continue
@@ -588,6 +642,15 @@ class ShadowMeshService @Inject constructor(
                         if(!transferReceiver.accept(senderId,msg,android.os.SystemClock.elapsedRealtime()){kind,name,data ->
                             saveNearbyAttachment(kind,name,data,senderId)
                         })return false
+                    }
+                    msg.startsWith("G_NTN|") -> {
+                        if(nearbyRole!=2)return false
+                        val parts=msg.split("|",limit=4)
+                        if(parts.size!=4||!allowedTarget(parts[1],secret))return false
+                        when(ntnStore.accept(parts[2],senderId,parts[1],secret,parts[3],System.currentTimeMillis())){
+                            0->return false
+                            1->{globalKnowledge.logEvent("DECRYPTOR",parts[3],5,parts[1],senderId);sendIncomingNotification(senderId,parts[3])}
+                        }
                     }
                     msg.startsWith("G_MSG|") -> {
                         val parts = msg.split("|", limit = 3)
@@ -702,10 +765,10 @@ class ShadowMeshService @Inject constructor(
         } catch (ignored: Exception) {}
     }
 
-    fun getIdentityPacket(s: String = globalKnowledge.activeSovereignSecret.value): String? {
+    fun getIdentityPacket(s: String = globalKnowledge.activeSovereignSecret.value, compact:Boolean=false): String? {
         if (s.length < 4) return null
         return if (myDilithiumPublicKey != null) {
-            val enc = encrypt("$HEARTBEAT_PREFIX$myNodeId|${Base64.encodeToString(myDilithiumPublicKey!!.encoded, Base64.NO_WRAP)}", s)
+            val enc = encrypt("$HEARTBEAT_PREFIX$myNodeId|${Base64.encodeToString(myDilithiumPublicKey!!.encoded, Base64.NO_WRAP)}", s,compact)
             if (enc == "ERROR_ENCRYPTING") null else enc
         } else null
     }
@@ -722,7 +785,7 @@ class ShadowMeshService @Inject constructor(
         }
     }
 
-    fun encrypt(payload: String, secret: String): String {
+    fun encrypt(payload: String, secret: String, compact:Boolean=false): String {
         if (secret.length < 4) return "ERROR_ENCRYPTING"
         return try {
             val sovereignTime = globalKnowledge.getSovereignTime()
@@ -735,7 +798,7 @@ class ShadowMeshService @Inject constructor(
                 init(Cipher.ENCRYPT_MODE, derivedKey, GCMParameterSpec(128, iv))
             }
             val rawPacket = byteArrayOf(PROTOCOL_MAGIC) + "[$sovereignTime] $payload".toByteArray(Charsets.UTF_8)
-            val aesData = cipher.doFinal(applySecurityPadding(rawPacket))
+            val aesData = cipher.doFinal(if(compact)OriginalOmegaCodec.pad(rawPacket,1024,random) else applySecurityPadding(rawPacket))
 
             val currentPub = deriveKyberPublicKey(secret)
             val encapsulation: ByteArray = if (currentPub != null) {

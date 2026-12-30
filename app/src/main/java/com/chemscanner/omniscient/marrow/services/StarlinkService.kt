@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.chemscanner.omniscient.transport.NtnNetwork
+import com.chemscanner.omniscient.transport.NtnPolicy
 import com.chemscanner.omniscient.marrow.repository.GlobalKnowledgeRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
@@ -30,7 +32,7 @@ class StarlinkService @Inject constructor(
     private val _isSatelliteActive = MutableStateFlow(false)
     val isSatelliteActive = _isSatelliteActive.asStateFlow()
 
-    private var satelliteNetwork: Network? = null
+    @Volatile private var satelliteNetwork: Network? = null
 
     init {
         // AUTO-START: Inițiem scanarea constelației la pornire
@@ -43,39 +45,19 @@ class StarlinkService @Inject constructor(
         }
     }
 
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            val caps = connectivityManager.getNetworkCapabilities(network)
-            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_SATELLITE) == true) {
-                satelliteNetwork = network
-                _isSatelliteActive.value = true
-                globalKnowledge.logEvent("STARLINK", "Android satellite network available (delivery not verified)", 5)
-            }
-        }
-
-        override fun onLost(network: Network) {
-            if (network == satelliteNetwork) {
-                satelliteNetwork = null
-                _isSatelliteActive.value = false
-                globalKnowledge.logEvent("STARLINK", "Satellite network lost", 3)
-            }
-        }
+    private fun refresh(){
+        val actual=NtnNetwork.snapshot(context).firstOrNull{it.kind==NtnPolicy.Kind.SATELLITE}
+        satelliteNetwork=actual?.network
+        _isSatelliteActive.value=actual!=null
     }
-
-    private fun connectToStarlink() {
-        if (android.os.Build.VERSION.SDK_INT < 35) return
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
-            // Am eliminat obligativitatea NET_CAPABILITY_INTERNET pentru a detecta și link-urile SOS/MMS satelit
-            .build()
-
-        try {
-            connectivityManager.registerNetworkCallback(request, networkCallback)
-            globalKnowledge.logEvent("STARLINK", "Scanning Constellation Handshake (API 35)...", 4)
-        } catch (e: Exception) {
-            globalKnowledge.logEvent("STARLINK", "Hardware access error: ${e.message}", 1)
-        }
+    private val networkCallback=object:ConnectivityManager.NetworkCallback(){
+        override fun onCapabilitiesChanged(network:Network,caps:NetworkCapabilities){refresh()}
+        override fun onLost(network:Network){refresh()}
     }
-    
-    fun getSatelliteNetwork(): Network? = satelliteNetwork
+    private fun connectToStarlink(){
+        refresh()
+        runCatching{connectivityManager.registerNetworkCallback(NtnNetwork.request(),networkCallback)}
+            .onFailure{globalKnowledge.logEvent("STARLINK","Android network monitoring unavailable",3)}
+    }
+    fun getSatelliteNetwork():Network?=satelliteNetwork
 }

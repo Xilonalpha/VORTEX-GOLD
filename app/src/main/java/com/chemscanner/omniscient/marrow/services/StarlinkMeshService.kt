@@ -66,7 +66,8 @@ class StarlinkMeshService @Inject constructor(
                 if (active) {
                     if (!_isMeshActive.value) {
                         updateMeshStatus(true)
-                        startOrbitalListener()
+                        // Legacy listener is retained for source compatibility, not auto-started.
+                        // Explicit SATELLITE_MULTICAST adapter owns legacy experimental routing.
                     }
                 } else {
                     // SMOOTHING: Așteptăm 3 secunde înainte de a stinge icoana (pentru a tolera micro-întreruperi)
@@ -117,6 +118,7 @@ class StarlinkMeshService @Inject constructor(
 
     fun sendViaSatellite(payload: String, priority: Int) {
         val satNetwork = starlinkService.get().getSatelliteNetwork() ?: return
+        // Historical multicast transmission is not invoked by the NTN chat path.
         scope.launch {
             try {
                 // No terrestrial MQTT fallback for satellite-only operation.

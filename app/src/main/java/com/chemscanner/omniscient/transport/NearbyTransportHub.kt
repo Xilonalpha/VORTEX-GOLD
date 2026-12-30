@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE }
+enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE, INTERNET_TEST, SATELLITE_MULTICAST }
 data class NearbyPeer(val id: String, val label: String)
 data class NearbyStatus(
     val route: NearbyRoute = NearbyRoute.ORIGINAL,
@@ -30,7 +30,7 @@ interface NearbyAdapter {
 }
 
 /** Explicit selection; no manual addresses, no broker fallback on nearby routes. */
-class NearbyTransportHub(private val context: Context, private val incoming: suspend (ByteArray) -> ByteArray?) {
+class NearbyTransportHub(private val context: Context, private val room:()->Pair<String,String>, private val incoming: suspend (ByteArray) -> ByteArray?) {
     private val _status = MutableStateFlow(NearbyStatus())
     val status = _status.asStateFlow()
     private val _optical = MutableStateFlow(OpticalUi())
@@ -44,9 +44,10 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
     private val lifecycleScope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
     private var launchJob:Job?=null
     private var previousClose:Job?=null
-    fun satelliteAvailable():Boolean=SatelliteTransport.available(context)
+    fun satelliteAvailable():Boolean=NtnNetwork.snapshot(context).any{it.kind==NtnPolicy.Kind.SATELLITE||it.kind==NtnPolicy.Kind.CONSTRAINED_CELLULAR}
+    fun satelliteDiagnostic()=NtnNetwork.diagnostic(context)
     fun permissions(route: NearbyRoute): Array<String> = when(route) {
-        NearbyRoute.ORIGINAL, NearbyRoute.SATELLITE -> emptyArray()
+        NearbyRoute.ORIGINAL, NearbyRoute.SATELLITE, NearbyRoute.INTERNET_TEST, NearbyRoute.SATELLITE_MULTICAST -> emptyArray()
         NearbyRoute.ACOUSTIC -> arrayOf(Manifest.permission.RECORD_AUDIO)
         NearbyRoute.OPTICAL -> arrayOf(Manifest.permission.CAMERA)
         NearbyRoute.WIFI_DIRECT -> if(Build.VERSION.SDK_INT >= 33)
@@ -55,9 +56,12 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
             arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
             else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
     }
-    @Synchronized fun start(route: NearbyRoute) {
+    @Synchronized fun start(route: NearbyRoute, allowCharged:Boolean=false) {
         stop()
         if(route == NearbyRoute.ORIGINAL) return
+        if(route==NearbyRoute.SATELLITE_MULTICAST && NtnNetwork.selected(context,true,false)?.kind!=NtnPolicy.Kind.SATELLITE){
+            _status.value=NearbyStatus(route,"Legacy multicast requires unmetered non-roaming satellite IP");return
+        }
         _status.value = NearbyStatus(route, "Starting")
         if(permissions(route).any { ContextCompat.checkSelfPermission(context,it) != PackageManager.PERMISSION_GRANTED }) {
             _status.value = NearbyStatus(route,"Permission missing"); return
@@ -75,7 +79,8 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
                 NearbyRoute.BLE -> BleMeshTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.ACOUSTIC -> AcousticTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
                 NearbyRoute.OPTICAL -> OpticalTransport(_optical,report){batch -> if(stamp==generation) incoming(batch) else null}
-                NearbyRoute.SATELLITE -> SatelliteTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
+                NearbyRoute.SATELLITE, NearbyRoute.INTERNET_TEST -> NtnTransport(context,route==NearbyRoute.SATELLITE,allowCharged,room,report){batch -> if(stamp==generation) incoming(batch) else null}
+                NearbyRoute.SATELLITE_MULTICAST -> SatelliteTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
                 else -> return@launch
             }
             adapter?.start()

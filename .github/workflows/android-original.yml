@@ -1,4 +1,4 @@
-name: VORTEX Original R07.1
+name: VORTEX Original R07.2
 on:
   push:
     branches: [original-rebuild]
@@ -14,9 +14,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android SDK 35
+      - name: Install Android SDK 36
         run: |
-          test -d "$ANDROID_HOME/platforms/android-35" || sdkmanager 'platforms;android-35'
+          test -d "$ANDROID_HOME/platforms/android-36" || sdkmanager 'platforms;android-36'
           test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" || sdkmanager 'build-tools;35.0.0'
       - name: JVM recovery regression
         run: |

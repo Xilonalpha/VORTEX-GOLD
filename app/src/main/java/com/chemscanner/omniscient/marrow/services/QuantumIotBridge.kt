@@ -74,6 +74,9 @@ class QuantumIotBridge @Inject constructor(
             runCatching { mqttClient?.disconnect() }; runCatching { mqttClient?.close() }; mqttClient = null; subscribedTopics.clear(); _gridActive.value = false
         }
     }
+    fun disableGrid(){
+        if(gridEnabled)toggleGrid()
+    }
     private val clientId by lazy { "N_${UUID.randomUUID().toString().take(6)}" }
 
     private var vpnResponseCallback: ((ByteArray) -> Unit)? = null
@@ -89,7 +92,7 @@ class QuantumIotBridge @Inject constructor(
         startTopicRotationLoop()
         startNodeWatchdog()
         monitorAndPublish()
-        observeSatelliteStatus()
+        // No automatic broker reconnect on satellite detection. NTN route has separate explicit consent.
         observeGroupChanges()
         observeTimeSync()
     }

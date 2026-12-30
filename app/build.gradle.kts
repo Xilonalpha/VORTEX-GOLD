@@ -7,14 +7,14 @@ plugins {
 }
 android {
     namespace = "com.chemscanner.omniscient"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         // Separate install; original VORTEX GOLD remains untouched.
         applicationId = "com.sovergeinchat.vortexoriginal"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "R07.1-VORTEX-GOLD-ORIGINAL"
+        versionCode = 9
+        versionName = "R07.2-VORTEX-GOLD-ORIGINAL"
         val issuer = providers.gradleProperty("vortexLicensePublicKey").orElse("").get()
         require(issuer.matches(Regex("[A-Za-z0-9+/=]*"))) { "Invalid issuer public key encoding" }
         buildConfigField("String", "LICENSE_ISSUER_PUBLIC_KEY", "\"$issuer\"")
