@@ -7,10 +7,13 @@ public final class NearbyFrames {
     public static final int MAX_BATCH = 2 * WireGuard.MAX_FRAME + 12;
     private static final int MAGIC = 0x564f5234; // VOR4
     private NearbyFrames() {}
-    public static byte[] encode(byte[] identity, byte[] message) throws IOException {
+    public static byte[] encode(byte[] identity, byte[] message) throws IOException {return encodeWithMagic(identity,message,MAGIC);}
+    public static byte[] encodeReliable(byte[] identity, byte[] message) throws IOException {return encodeWithMagic(identity,message,0x564f5235);}
+    public static boolean reliable(byte[] batch){return batch.length>=4 && batch[0]==0x56 && batch[1]==0x4f && batch[2]==0x52 && batch[3]==0x35;}
+    private static byte[] encodeWithMagic(byte[] identity,byte[] message,int magic) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         DataOutputStream d = new DataOutputStream(buf);
-        d.writeInt(MAGIC);
+        d.writeInt(magic);
         for (byte[] b : new byte[][]{identity,message}) {
             if (b.length < 1 || b.length > WireGuard.MAX_FRAME) throw new IOException("Envelope size");
             d.writeInt(b.length); d.write(b);
@@ -20,7 +23,7 @@ public final class NearbyFrames {
     public static byte[][] decode(byte[] batch) throws IOException {
         if (batch.length > MAX_BATCH) throw new IOException("Batch size");
         DataInputStream d = new DataInputStream(new ByteArrayInputStream(batch));
-        if (d.readInt() != MAGIC) throw new IOException("Protocol");
+        int magic=d.readInt(); if (magic != MAGIC && magic != 0x564f5235) throw new IOException("Protocol");
         byte[][] data = {WireGuard.readField(d,1,WireGuard.MAX_FRAME),WireGuard.readField(d,1,WireGuard.MAX_FRAME)};
         if (d.read() != -1) throw new IOException("Trailing bytes");
         return data;

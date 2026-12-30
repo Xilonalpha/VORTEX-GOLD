@@ -8,6 +8,8 @@ import android.content.Context
 import com.chemscanner.omniscient.security.WireGuard
 import com.chemscanner.omniscient.security.OriginalOmegaCodec
 import com.chemscanner.omniscient.security.NearbyFrames
+import com.chemscanner.omniscient.security.NearbyReceipt
+import com.chemscanner.omniscient.security.NearbyTransfers
 import com.chemscanner.omniscient.transport.NearbyTransportHub
 import com.chemscanner.omniscient.transport.NearbyRoute
 import kotlinx.coroutines.channels.Channel
@@ -70,13 +72,21 @@ class ShadowMeshService @Inject constructor(
     private var identityHeartbeatJob: Job? = null
     private val messageDeduplicator = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val authenticatedReplay = WireGuard.ReplayCache(16384)
-    private data class Incoming(val packets: List<String>, val senderIp: String?)
+    private data class Incoming(val packets: List<String>, val senderIp: String?, val batch: ByteArray? = null,
+        val receipt: CompletableDeferred<ByteArray?>? = null)
+    private data class Accepted(val sender: String,val secret: String)
+    private data class SavedReceipt(val tag: ByteArray,val time: Long)
+    private val receiptCache = LinkedHashMap<String,SavedReceipt>()
+    private val transferReceiver = NearbyTransfers()
     private val incomingQueue = Channel<Incoming>(32)
     val nearby = NearbyTransportHub(context) { batch ->
-        if (isGhostModeActive) runCatching {
+        if (!isGhostModeActive) null else try {
             val frames = NearbyFrames.decode(batch)
-            incomingQueue.trySend(Incoming(frames.map { it.toString(Charsets.UTF_8) }, null))
-        }
+            val reply = CompletableDeferred<ByteArray?>()
+            if(!incomingQueue.trySend(Incoming(frames.map { it.toString(Charsets.UTF_8) }, null, batch, reply)).isSuccess) null
+            else withTimeoutOrNull(18000){reply.await()}
+        } catch(e: CancellationException){throw e}
+        catch(_:Exception){null}
     }
     private val nearbySendLock = kotlinx.coroutines.sync.Mutex()
 
@@ -110,10 +120,16 @@ class ShadowMeshService @Inject constructor(
         loadIdentity()
         scope.launch {
             for (item in incomingQueue) {
-                if (!isGhostModeActive) continue
-                for (packet in item.packets) {
-                    if (!isGhostModeActive) break
-                    unwrapSteganography(packet)?.let { handlePQ(it, item.senderIp) }
+                if (!isGhostModeActive) {item.receipt?.complete(null);continue}
+                if(item.batch!=null && NearbyFrames.reliable(item.batch)) {
+                    val tag=runCatching { acceptNearbyBatch(item) }.getOrNull()
+                    item.receipt?.complete(tag)
+                } else {
+                    for (packet in item.packets) {
+                        if (!isGhostModeActive) break
+                        unwrapSteganography(packet)?.let { handlePQ(it, item.senderIp) }
+                    }
+                    item.receipt?.complete(null)
                 }
             }
         }
@@ -194,7 +210,9 @@ class ShadowMeshService @Inject constructor(
     fun deactivateShadowMesh() {
         isGhostModeActive = false
         nearby.stop()
-        while (incomingQueue.tryReceive().isSuccess) { }
+        while (true) { val item=incomingQueue.tryReceive().getOrNull() ?: break; item.receipt?.complete(null) }
+        synchronized(receiptCache){receiptCache.clear()}
+        transferReceiver.clear()
         identityHeartbeatJob?.cancel()
         p2pEngine.get().stopEngine()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
@@ -235,16 +253,45 @@ class ShadowMeshService @Inject constructor(
         }
     }
 
+    private suspend fun reliableSend(payload:String,secret:String,route:NearbyRoute):Boolean {
+        if(!isGhostModeActive || route==NearbyRoute.ORIGINAL || nearby.status.value.route!=route || secret.length<4)return false
+        val identity=getIdentityPacket(secret) ?: return false
+        val message=encrypt(payload,secret)
+        if(message=="ERROR_ENCRYPTING")return false
+        val batch=NearbyFrames.encodeReliable(identity.toByteArray(Charsets.UTF_8),message.toByteArray(Charsets.UTF_8))
+        repeat(2){
+            if(!isGhostModeActive || nearby.status.value.route!=route)return false
+            val tag=nearby.send(route,batch)
+            if(NearbyReceipt.matches(secret,batch,tag))return true
+            delay(600)
+        }
+        return false
+    }
+
+    private fun acceptNearbyBatch(item:Incoming):ByteArray? {
+        val batch=item.batch ?: return null
+        val id=NearbyReceipt.id(batch)
+        val now=android.os.SystemClock.elapsedRealtime()
+        synchronized(receiptCache){
+            receiptCache.entries.removeAll{ now-it.value.time>600000 }
+            receiptCache[id]?.let{return it.tag.copyOf()}
+        }
+        val identity=unwrapSteganography(item.packets[0])?.let{handlePQ(it,null,nearbyRole=1)} ?: return null
+        if(!isGhostModeActive)return null
+        val data=unwrapSteganography(item.packets[1])?.let{handlePQ(it,null,identity,2)} ?: return null
+        val tag=NearbyReceipt.tag(data.secret,batch)
+        synchronized(receiptCache){
+            if(receiptCache.size>=1024)receiptCache.remove(receiptCache.keys.first())
+            receiptCache[id]=SavedReceipt(tag.copyOf(),now)
+        }
+        return tag
+    }
+
     fun sendNearbyText(text: String, secret: String, groupId: String?, route: NearbyRoute, done: (Boolean) -> Unit) {
         scope.launch {
             val sent = nearbySendLock.withLock {
-                if (!isGhostModeActive || route == NearbyRoute.ORIGINAL || secret.length < 4) return@withLock false
-                val identity = getIdentityPacket(secret) ?: return@withLock false
-                val message = encrypt("G_MSG|${groupId ?: "GLOBAL"}|$text", secret)
-                if (message == "ERROR_ENCRYPTING") return@withLock false
                 try {
-                    val batch = NearbyFrames.encode(identity.toByteArray(Charsets.UTF_8), message.toByteArray(Charsets.UTF_8))
-                    if (!nearby.send(route, batch)) return@withLock false
+                    if(!reliableSend("G_MSG|${groupId ?: "GLOBAL"}|$text",secret,route))return@withLock false
                     globalKnowledge.logEvent("MESH_SEND", text, 2, groupId ?: "GLOBAL", myNodeId)
                     true
                 } catch (e: CancellationException) { throw e }
@@ -252,6 +299,53 @@ class ShadowMeshService @Inject constructor(
             }
             withContext(Dispatchers.Main) { done(sent) }
         }
+    }
+
+    fun sendNearbyAttachment(uri:Uri?,file:File?,secret:String,groupId:String?,route:NearbyRoute,
+        progress:(Float)->Unit,done:(Boolean)->Unit){
+        scope.launch {
+            val sent=nearbySendLock.withLock {
+                try{
+                    val bytes=(if(uri!=null)context.contentResolver.openInputStream(uri) else file?.inputStream())
+                        ?.use{WireGuard.readLimited(it,WireGuard.MAX_FILE)} ?: return@withLock false
+                    val name=if(uri!=null) {
+                        val raw=context.contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)
+                            ?.use{if(it.moveToFirst())it.getString(0) else null}
+                        runCatching{WireGuard.safeFilename(raw ?: "file.bin")}.getOrElse{"file.bin"}
+                    } else "voice.m4a"
+                    val kind=if(uri!=null)"FILE" else "VOICE"
+                    val id=UUID.randomUUID().toString()
+                    val hash=NearbyReceipt.id(bytes)
+                    val count=NearbyTransfers.count(bytes.size)
+                    for(i in 0 until count){
+                        val payload=NearbyTransfers.chunk(groupId ?: "GLOBAL",id,kind,name,bytes,i,hash)
+                        if(!reliableSend(payload,secret,route))return@withLock false
+                        withContext(Dispatchers.Main){progress((i+1).toFloat()/count)}
+                    }
+                    globalKnowledge.logEvent("FILE_SEND","$kind sent: $name",2,groupId ?: "GLOBAL",myNodeId)
+                    true
+                }catch(e:CancellationException){throw e}
+                catch(_:Exception){false}
+            }
+            withContext(Dispatchers.Main){done(sent)}
+        }
+    }
+
+    private fun allowedTarget(target:String,secret:String):Boolean =
+        ((target=="GLOBAL" || target==myNodeId) && secret==globalKnowledge.masterSovereignSecret.value) ||
+            globalKnowledge.sovereignGroups.value.any{ it.groupId==target && it.sharedSecret==secret }
+
+    private fun saveNearbyAttachment(kind:String,name:String,data:ByteArray,sender:String):Boolean {
+        val dir=if(kind=="VOICE")context.cacheDir else File(context.getExternalFilesDir(null) ?: context.filesDir,"SovereignDownloads")
+        if(!dir.exists() && !dir.mkdirs())return false
+        val target=if(kind=="VOICE")File(dir,"last_voice_recv.m4a") else File(dir,"${UUID.randomUUID()}_$name")
+        val temp=File.createTempFile("nearby-", ".part",dir)
+        try{
+            FileOutputStream(temp).use{it.write(data);it.fd.sync()}
+            if(!temp.renameTo(target))return false
+            globalKnowledge.logEvent(if(kind=="VOICE")"VOICE_RECV" else "FILE_RECV","Received: ${target.name}",5,"GLOBAL",sender)
+            return true
+        }finally{temp.delete()}
     }
 
     fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
@@ -325,13 +419,13 @@ class ShadowMeshService @Inject constructor(
         if (isGhostModeActive) incomingQueue.trySend(Incoming(listOf(payload), senderIp))
     }
 
-    private fun handlePQ(payload: String, senderIp: String? = null) {
+    private fun handlePQ(payload: String, senderIp: String? = null, expected:Accepted?=null, nearbyRole:Int=0): Accepted? {
             try {
                 val raw = Base64.decode(payload, Base64.NO_WRAP)
                 var p = 0
                 val nLen = raw[p++].toInt() and 0xFF
                 val sId = String(raw.copyOfRange(p, p + nLen), Charsets.UTF_8); p += nLen
-                if (sId == myNodeId) return
+                if (sId == myNodeId || expected!=null && expected.sender!=sId) return null
 
                 val iv = raw.copyOfRange(p, p + 12); p += 12
                 fun read(): ByteArray {
@@ -351,16 +445,17 @@ class ShadowMeshService @Inject constructor(
                 }
 
                 for (s in secrets) {
-                    if (s.length < 4) continue
-                    if (decryptFinal(aesCT, iv, s, sId, sig, kyberCT)) {
+                    if (s.length < 4 || expected!=null && expected.secret!=s) continue
+                    if (decryptFinal(aesCT, iv, s, sId, sig, kyberCT,nearbyRole)) {
                         if (senderIp != null) p2pEngine.get().updatePeerActivity(sId, senderIp)
-                        return
+                        return Accepted(sId,s)
                     }
                 }
             } catch (ignored: Exception) { }
+        return null
     }
 
-    private fun decryptFinal(shuffledData: ByteArray, iv: ByteArray, secret: String, senderId: String, sig: ByteArray, kyberCT: ByteArray): Boolean {
+    private fun decryptFinal(shuffledData: ByteArray, iv: ByteArray, secret: String, senderId: String, sig: ByteArray, kyberCT: ByteArray, nearbyRole:Int=0): Boolean {
         val sovereignTime = globalKnowledge.getSovereignTime()
         val offsets = listOf(0L, 300000L, -300000L, 600000L, -600000L)
 
@@ -404,6 +499,8 @@ class ShadowMeshService @Inject constructor(
                 }
 
                 val msg = rawMsg.substringAfter("] ")
+                if(nearbyRole==1 && !msg.startsWith(HEARTBEAT_PREFIX))return false
+                if(nearbyRole==2 && !(msg.startsWith("G_MSG|") || msg.startsWith("N5_CHUNK|")))return false
                 // Bootstrap identity only from a correctly signed encrypted heartbeat.
                 if (pubKey == null) {
                     if (!msg.startsWith(HEARTBEAT_PREFIX)) continue
@@ -414,15 +511,25 @@ class ShadowMeshService @Inject constructor(
                     val verifier = DilithiumSigner().apply { init(false, candidate) }
                     if (!verifier.verifySignature(unshuffled, sig)) continue
                 }
-                if (!authenticatedReplay.accept(hashPayload(Base64.encodeToString(sig, Base64.NO_WRAP)), System.currentTimeMillis())) return false
+                if (!authenticatedReplay.accept(hashPayload(Base64.encodeToString(sig, Base64.NO_WRAP)), System.currentTimeMillis()))
+                    return nearbyRole==1 && pubKey!=null
                 when {
-                    msg.startsWith(HEARTBEAT_PREFIX) -> handleIdentityPulse(msg, senderId)
+                    msg.startsWith(HEARTBEAT_PREFIX) -> {
+                        handleIdentityPulse(msg, senderId)
+                        if(nearbyRole==1 && !peerPublicKeys.containsKey(senderId))return false
+                    }
+                    msg.startsWith("N5_CHUNK|") -> {
+                        if(nearbyRole!=2 || !allowedTarget(msg.split("|",limit=3).getOrElse(1){""},secret))return false
+                        if(!transferReceiver.accept(senderId,msg,android.os.SystemClock.elapsedRealtime()){kind,name,data ->
+                            saveNearbyAttachment(kind,name,data,senderId)
+                        })return false
+                    }
                     msg.startsWith("G_MSG|") -> {
                         val parts = msg.split("|", limit = 3)
                         if (parts.size >= 3 && ((parts[1] == "GLOBAL" || parts[1] == myNodeId) && secret == globalKnowledge.masterSovereignSecret.value || globalKnowledge.sovereignGroups.value.any { it.groupId == parts[1] && it.sharedSecret == secret })) {
                             globalKnowledge.logEvent("DECRYPTOR", parts[2], 5, parts[1], senderId)
                             sendIncomingNotification(senderId, parts[2])
-                        }
+                        } else if(nearbyRole==2)return false
                     }
                     msg.startsWith("RAW_CHUNK:") -> handleFileChunk(msg.substringAfter("RAW_CHUNK:"), senderId)
                     msg.startsWith("VOICE_FRAG:") -> handleVoiceChunk(msg.substringAfter("VOICE_FRAG:"), senderId)

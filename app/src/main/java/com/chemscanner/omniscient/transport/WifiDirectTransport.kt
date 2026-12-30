@@ -24,7 +24,7 @@ import java.util.UUID
 class WifiDirectTransport(
     private val context: Context,
     private val report: (NearbyStatus) -> Unit,
-    private val incoming: (ByteArray) -> Unit
+    private val incoming: suspend (ByteArray) -> ByteArray?
 ): NearbyAdapter {
     private val manager = context.getSystemService(WifiP2pManager::class.java)
     private val scope = CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
@@ -41,6 +41,11 @@ class WifiDirectTransport(
     private var servicePublished = false
     private var groupObserved = false
     private var discovery: Job? = null
+    private val writeLock = Any()
+    private data class Pending(val socket: Socket,val reply: CompletableDeferred<ByteArray>)
+    private val pending = java.util.concurrent.atomic.AtomicReference<Pending?>()
+    private val ackMagic = byteArrayOf(0x41,0x43,0x4b,0x35)
+
     private val instance = "VORTEX-"+UUID.randomUUID().toString().take(8)
     private fun state(detail: String, ready: Boolean = socket?.isConnected == true && socket?.isClosed == false) {
         if(!closed) report(NearbyStatus(NearbyRoute.WIFI_DIRECT,detail,peers.values.toList(),chosen,ready))
@@ -138,7 +143,12 @@ class WifiDirectTransport(
                         val input=DataInputStream(BufferedInputStream(link.getInputStream()))
                         while(isActive && !closed && socket===link) {
                             val batch=WireGuard.readField(input,1,NearbyFrames.MAX_BATCH)
-                            incoming(batch)
+                            if(batch.size==20 && batch.copyOfRange(0,4).contentEquals(ackMagic)) {
+                                pending.get()?.takeIf{it.socket===link}?.reply?.complete(batch.copyOfRange(4,20))
+                            } else {
+                                val receipt=incoming(batch)
+                                if(receipt!=null && receipt.size==16 && NearbyFrames.reliable(batch)) write(link,ackMagic+receipt)
+                            }
                         }
                     }
                 } catch(e:CancellationException){throw e}
@@ -148,18 +158,28 @@ class WifiDirectTransport(
             }
         }
     }
-    override suspend fun send(batch:ByteArray):Boolean = withContext(Dispatchers.IO) {
-        val link=socket ?: return@withContext false
-        // Closing the socket interrupts a stalled write, including when the UI is stopped.
+    private fun write(link:Socket,batch:ByteArray):Boolean {
         val watchdog=CoroutineScope(Dispatchers.IO).launch {delay(15000);runCatching {link.close()} }
-        try {
-            val out=DataOutputStream(link.getOutputStream())
-            require(batch.size in 1..NearbyFrames.MAX_BATCH)
-            out.writeInt(batch.size);out.write(batch);out.flush();true
+        return try {
+            synchronized(writeLock){
+                val out=DataOutputStream(link.getOutputStream())
+                require(batch.size in 1..NearbyFrames.MAX_BATCH)
+                out.writeInt(batch.size);out.write(batch);out.flush()
+            };true
         } catch(_:Exception){runCatching {link.close()};false}
         finally {watchdog.cancel()}
     }
+    override suspend fun send(batch:ByteArray):ByteArray? = withContext(Dispatchers.IO) {
+        val link=socket ?: return@withContext null
+        val p=Pending(link,CompletableDeferred())
+        if(!pending.compareAndSet(null,p))return@withContext null
+        try {
+            if(!write(link,batch))return@withContext null
+            withTimeoutOrNull(20000){p.reply.await()}
+        } finally {pending.compareAndSet(p,null)}
+    }
     private fun stopConnection() {
+        pending.getAndSet(null)?.reply?.complete(byteArrayOf())
         connection?.cancel();connection=null
         runCatching {listener?.close()};listener=null
         runCatching {socket?.close()};socket=null;endpoint=null

@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 class BleMeshTransport(
     private val context:Context,
     private val report:(NearbyStatus)->Unit,
-    private val incoming:(ByteArray)->Unit
+    private val incoming:suspend (ByteArray)->ByteArray?
 ): NearbyAdapter {
     private val manager=context.getSystemService(BluetoothManager::class.java)
     private val adapter=manager?.adapter
@@ -31,6 +31,10 @@ class BleMeshTransport(
     private val seen=ConcurrentHashMap<String,Long>()
     private data class Partial(val receiver:NearbyFrames.Receiver=NearbyFrames.Receiver(),var last:Long=0)
     private val partial=HashMap<String,Partial>()
+    private val receipts=ConcurrentHashMap<String,ByteArray>()
+    private val sessions=ConcurrentHashMap<String,Long>()
+    private val sequence=java.util.concurrent.atomic.AtomicLong()
+
     @Volatile private var closed=false
     @Volatile private var server:BluetoothGattServer?=null
     @Volatile private var activeGatt:BluetoothGatt?=null
@@ -77,17 +81,21 @@ class BleMeshTransport(
         }
         override fun onConnectionStateChange(device:BluetoothDevice,status:Int,newState:Int) {
             synchronized(partial){partial.remove(device.address)}
+            receipts.remove(device.address)
+            if(newState==BluetoothProfile.STATE_CONNECTED && sessions.size<16) sessions[device.address]=sequence.incrementAndGet()
+            else sessions.remove(device.address)
         }
         override fun onCharacteristicWriteRequest(device:BluetoothDevice,requestId:Int,characteristic:BluetoothGattCharacteristic,
             preparedWrite:Boolean,responseNeeded:Boolean,offset:Int,value:ByteArray){
             var result=BluetoothGatt.GATT_FAILURE
             var complete:ByteArray?=null
-            if(!closed && characteristic.uuid==CHARACTERISTIC_UUID && !preparedWrite && offset==0 && responseNeeded){
+            if(!closed && sessions.containsKey(device.address) && characteristic.uuid==CHARACTERISTIC_UUID && !preparedWrite && offset==0 && responseNeeded){
                 try {
                     synchronized(partial){
                         val now=SystemClock.elapsedRealtime()
                         partial.entries.removeAll{now-it.value.last>30000}
                         val id=device.address
+                        if(value.firstOrNull()==1.toByte()) receipts.remove(id)
                         if(partial.size>=4 && id !in partial)throw IllegalStateException("Receiver capacity")
                         val p=partial.getOrPut(id){Partial()}
                         p.last=now
@@ -99,7 +107,19 @@ class BleMeshTransport(
             }
             if(responseNeeded)runCatching{server?.sendResponse(device,requestId,result,0,null)}
             // GATT success confirms framing only, not OMEGA application acceptance.
-            if(result==BluetoothGatt.GATT_SUCCESS)complete?.let(incoming)
+            if(result==BluetoothGatt.GATT_SUCCESS)complete?.let { batch ->
+                val key=device.address
+                val session=sessions[key]
+                scope.launch(Dispatchers.IO){
+                    val receipt=incoming(batch)
+                    if(receipt!=null && receipt.size==16 && session!=null && sessions[key]==session && !closed)receipts[key]=receipt
+                }
+            }
+        }
+        override fun onCharacteristicReadRequest(device:BluetoothDevice,requestId:Int,offset:Int,characteristic:BluetoothGattCharacteristic){
+            val receipt=receipts[device.address]
+            val valid=!closed && characteristic.uuid==RECEIPT_UUID && offset==0
+            runCatching{server?.sendResponse(device,requestId,if(valid)BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE,0,if(valid) receipt ?: byteArrayOf() else null)}
         }
     }
     override fun start(){
@@ -111,6 +131,8 @@ class BleMeshTransport(
         val service=BluetoothGattService(SERVICE_UUID,BluetoothGattService.SERVICE_TYPE_PRIMARY)
         service.addCharacteristic(BluetoothGattCharacteristic(CHARACTERISTIC_UUID,
             BluetoothGattCharacteristic.PROPERTY_WRITE,BluetoothGattCharacteristic.PERMISSION_WRITE))
+        service.addCharacteristic(BluetoothGattCharacteristic(RECEIPT_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ,BluetoothGattCharacteristic.PERMISSION_READ))
         require(server?.addService(service)==true)
         state("Starting GATT service")
         scope.launch {
@@ -122,51 +144,70 @@ class BleMeshTransport(
         }
     }
     override fun select(id:String){if(!closed && devices.containsKey(id)){chosen=id;state("BLE peer selected")}}
-    override suspend fun send(batch:ByteArray):Boolean = withContext(Dispatchers.IO){
-        val device=chosen?.let{devices[it]} ?: return@withContext false
-        if(closed)return@withContext false
+    override suspend fun send(batch:ByteArray):ByteArray? = withContext(Dispatchers.IO){
+        val device=chosen?.let{devices[it]} ?: return@withContext null
+        if(closed)return@withContext null
         val connected=CompletableDeferred<Boolean>()
         val mtu=CompletableDeferred<Int>()
         val discovered=CompletableDeferred<Boolean>()
         val disconnected=CompletableDeferred<Unit>()
         val written=java.util.concurrent.atomic.AtomicReference(CompletableDeferred<Boolean>())
+        val read=java.util.concurrent.atomic.AtomicReference(CompletableDeferred<ByteArray>())
         val callback=object:BluetoothGattCallback(){
             override fun onConnectionStateChange(gatt:BluetoothGatt,status:Int,newState:Int){
                 if(status==BluetoothGatt.GATT_SUCCESS && newState==BluetoothProfile.STATE_CONNECTED)connected.complete(true)
                 else if(newState==BluetoothProfile.STATE_DISCONNECTED || status!=BluetoothGatt.GATT_SUCCESS){
-                    disconnected.complete(Unit);connected.complete(false);mtu.complete(23);discovered.complete(false);written.get().complete(false)
+                    disconnected.complete(Unit);connected.complete(false);mtu.complete(23);discovered.complete(false);written.get().complete(false);read.get().complete(byteArrayOf())
                 }
             }
             override fun onMtuChanged(gatt:BluetoothGatt,value:Int,status:Int){mtu.complete(if(status==BluetoothGatt.GATT_SUCCESS)value else 23)}
             override fun onServicesDiscovered(gatt:BluetoothGatt,status:Int){discovered.complete(status==BluetoothGatt.GATT_SUCCESS)}
+            @Suppress("DEPRECATION")
+            override fun onCharacteristicRead(gatt:BluetoothGatt,characteristic:BluetoothGattCharacteristic,status:Int){
+                if(Build.VERSION.SDK_INT<33)read.get().complete(if(status==BluetoothGatt.GATT_SUCCESS)characteristic.value ?: byteArrayOf() else byteArrayOf())
+            }
+            override fun onCharacteristicRead(gatt:BluetoothGatt,characteristic:BluetoothGattCharacteristic,value:ByteArray,status:Int){
+                read.get().complete(if(status==BluetoothGatt.GATT_SUCCESS)value else byteArrayOf())
+            }
             override fun onCharacteristicWrite(gatt:BluetoothGatt,characteristic:BluetoothGattCharacteristic,status:Int){written.get().complete(status==BluetoothGatt.GATT_SUCCESS)}
         }
         var link:BluetoothGatt?=null
         try {
-            withTimeout(120000){
-                val gatt=device.connectGatt(context,false,callback,BluetoothDevice.TRANSPORT_LE) ?: return@withTimeout false
+            withTimeout(145000){
+                val gatt=device.connectGatt(context,false,callback,BluetoothDevice.TRANSPORT_LE) ?: return@withTimeout null
                 link=gatt;activeGatt=gatt
-                if(closed || !withTimeout(10000){connected.await()})return@withTimeout false
-                val negotiated=if(gatt.requestMtu(517)) withTimeoutOrNull(5000){mtu.await()} ?: return@withTimeout false else 23
-                if(disconnected.isCompleted || !gatt.discoverServices() || !withTimeout(10000){discovered.await()})return@withTimeout false
-                val char=gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID) ?: return@withTimeout false
+                if(closed || !withTimeout(10000){connected.await()})return@withTimeout null
+                val negotiated=if(gatt.requestMtu(517)) withTimeoutOrNull(5000){mtu.await()} ?: return@withTimeout null else 23
+                if(disconnected.isCompleted || !gatt.discoverServices() || !withTimeout(10000){discovered.await()})return@withTimeout null
+                val char=gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID) ?: return@withTimeout null
                 val limit=(negotiated-3).coerceIn(20,512)
                 var offset=0
                 while(offset<batch.size){
-                    if(closed || disconnected.isCompleted)return@withTimeout false
+                    if(closed || disconnected.isCompleted)return@withTimeout null
                     val bytes=NearbyFrames.fragment(batch,offset,limit)
                     written.set(CompletableDeferred())
                     val queued=if(Build.VERSION.SDK_INT>=33)
                         gatt.writeCharacteristic(char,bytes,BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)==BluetoothStatusCodes.SUCCESS
                     else {char.writeType=BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;char.value=bytes;gatt.writeCharacteristic(char)}
-                    if(!queued || !withTimeout(5000){written.get().await()})return@withTimeout false
+                    if(!queued || !withTimeout(5000){written.get().await()})return@withTimeout null
                     offset+=bytes.size-5
                 }
-                true
+                val receiptChar=gatt.getService(SERVICE_UUID)?.getCharacteristic(RECEIPT_UUID) ?: return@withTimeout null
+                withTimeoutOrNull(20000){
+                    var tag:ByteArray?=null
+                    while(isActive && !disconnected.isCompleted && !closed){
+                        read.set(CompletableDeferred())
+                        if(!gatt.readCharacteristic(receiptChar))break
+                        val value=withTimeoutOrNull(5000){read.get().await()} ?: break
+                        if(value.size==16){tag=value;break}
+                        delay(300)
+                    }
+                    tag
+                }
             }
-        } catch(e:TimeoutCancellationException){false}
+        } catch(e:TimeoutCancellationException){null}
         catch(e:CancellationException){throw e}
-        catch(_:Exception){false}
+        catch(_:Exception){null}
         finally {runCatching{link?.disconnect()};runCatching{link?.close()};if(activeGatt===link)activeGatt=null}
     }
     override fun close(){
@@ -175,10 +216,11 @@ class BleMeshTransport(
         runCatching{advertiser?.stopAdvertising(advertiseCallback)}
         runCatching{activeGatt?.disconnect()};runCatching{activeGatt?.close()};activeGatt=null
         runCatching{server?.close()};server=null
-        synchronized(partial){partial.clear()};devices.clear();seen.clear()
+        synchronized(partial){partial.clear()};devices.clear();seen.clear();receipts.clear();sessions.clear()
     }
     companion object{
         val SERVICE_UUID:UUID=UUID.fromString("0000cafe-0000-1000-8000-00805f9b34fb")
+        val RECEIPT_UUID:UUID=UUID.fromString("0000bef0-0000-1000-8000-00805f9b34fb")
         val CHARACTERISTIC_UUID:UUID=UUID.fromString("0000beef-0000-1000-8000-00805f9b34fb")
     }
 }

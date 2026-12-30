@@ -23,16 +23,16 @@ data class NearbyStatus(
 interface NearbyAdapter {
     fun start()
     fun select(id: String)
-    suspend fun send(batch: ByteArray): Boolean
+    suspend fun send(batch: ByteArray): ByteArray?
     fun close()
 }
 
 /** Explicit selection; no manual addresses, no broker fallback on nearby routes. */
-class NearbyTransportHub(private val context: Context, private val incoming: (ByteArray) -> Unit) {
+class NearbyTransportHub(private val context: Context, private val incoming: suspend (ByteArray) -> ByteArray?) {
     private val _status = MutableStateFlow(NearbyStatus())
     val status = _status.asStateFlow()
     @Volatile private var adapter: NearbyAdapter? = null
-    private var generation = 0L
+    @Volatile private var generation = 0L
     private val sendLock = Mutex()
     fun permissions(route: NearbyRoute): Array<String> = when(route) {
         NearbyRoute.ORIGINAL -> emptyArray()
@@ -55,8 +55,8 @@ class NearbyTransportHub(private val context: Context, private val incoming: (By
         } }
         try {
             adapter = when(route) {
-                NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report, incoming)
-                NearbyRoute.BLE -> BleMeshTransport(context, report, incoming)
+                NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
+                NearbyRoute.BLE -> BleMeshTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 else -> return
             }
             adapter?.start()
@@ -67,9 +67,9 @@ class NearbyTransportHub(private val context: Context, private val incoming: (By
         }
     }
     fun select(id: String) { adapter?.select(id) }
-    suspend fun send(route: NearbyRoute, batch: ByteArray): Boolean = sendLock.withLock {
-        val link = adapter ?: return@withLock false
-        if(_status.value.route != route || !_status.value.ready) return@withLock false
+    suspend fun send(route: NearbyRoute, batch: ByteArray): ByteArray? = sendLock.withLock {
+        val link = adapter ?: return@withLock null
+        if(_status.value.route != route || !_status.value.ready) return@withLock null
         _status.value = _status.value.copy(busy=true)
         try { link.send(batch) }
         finally { if(adapter === link) _status.value = _status.value.copy(busy=false) }

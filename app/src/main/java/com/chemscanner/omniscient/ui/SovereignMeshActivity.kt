@@ -69,8 +69,14 @@ class SovereignMeshActivity : ComponentActivity() {
     @Inject lateinit var externalBridge: ExternalBridgeService
     @Inject lateinit var starlinkMesh: StarlinkMeshService
 
+    private var pickingNearbyFile=false
+    private val pickerHandler=android.os.Handler(android.os.Looper.getMainLooper())
+    private val pickerTimeout=Runnable{if(pickingNearbyFile){pickingNearbyFile=false;shadowMesh.nearby.stop()}}
+    fun beginNearbyPicker(){pickingNearbyFile=true;pickerHandler.removeCallbacks(pickerTimeout);pickerHandler.postDelayed(pickerTimeout,120000)}
+    fun finishNearbyPicker(){pickingNearbyFile=false;pickerHandler.removeCallbacks(pickerTimeout)}
+    override fun onDestroy(){finishNearbyPicker();shadowMesh.nearby.stop();super.onDestroy()}
     override fun onStop() {
-        shadowMesh.nearby.stop()
+        if(!pickingNearbyFile)shadowMesh.nearby.stop()
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         super.onStop()
@@ -274,13 +280,21 @@ fun SovereignMeshScreen(
     }
 
 
+    var pickerRoute by remember { mutableStateOf(NearbyRoute.ORIGINAL) }
     val fileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
+        (context as? SovereignMeshActivity)?.finishNearbyPicker()
         uri?.let {
             if (sovereignSecret.isNotBlank()) {
-                shadowMesh.sendSovereignFile(it, sovereignSecret, activeGroupId) { progress: Float ->
+                if(pickerRoute==NearbyRoute.ORIGINAL)shadowMesh.sendSovereignFile(it, sovereignSecret, activeGroupId) { progress: Float ->
                     transferProgress = progress
+                } else {
+                    sendingNearby=true;transferProgress=0f
+                    shadowMesh.sendNearbyAttachment(it,null,sovereignSecret,activeGroupId,pickerRoute,{transferProgress=it}){ok->
+                        sendingNearby=false;transferProgress=0f
+                        Toast.makeText(context,if(ok)"File accepted by receiving group member" else "File transfer not confirmed",Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -442,7 +456,7 @@ fun SovereignMeshScreen(
                                 enabled = !sendingNearby)
                         }
                     }
-                    Text("Nearby text only • no broker fallback • receipt not verified",
+                    Text("Nearby R05 text / file / voice note • authenticated group receipt • no broker fallback",
                         color = Color.Gray, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 }
 
@@ -519,7 +533,11 @@ fun SovereignMeshScreen(
                     Spacer(Modifier.height(12.dp))
                     
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(enabled = originalRoute, onClick = { fileLauncher.launch("*/*") }) { Icon(Icons.Default.AttachFile, null, tint = Color.Cyan) }
+                        IconButton(enabled = !sendingNearby && (originalRoute || nearbyStatus.ready), onClick = {
+                            pickerRoute=nearbyStatus.route
+                            if(!originalRoute)(context as? SovereignMeshActivity)?.beginNearbyPicker()
+                            fileLauncher.launch("*/*")
+                        }) { Icon(Icons.Default.AttachFile, null, tint = Color.Cyan) }
                         
                         SovereignTerminalInput(
                             value = messageText,
@@ -534,9 +552,9 @@ fun SovereignMeshScreen(
                         if (messageText.isBlank()) {
                             IconButton(
                                 onClick = { },
-                                enabled = originalRoute,
+                                enabled = !sendingNearby && (originalRoute || nearbyStatus.ready),
                                 modifier = Modifier.pointerInteropFilter {
-                                    if (!originalRoute) return@pointerInteropFilter false
+                                    if (sendingNearby || (!originalRoute && !nearbyStatus.ready && !isRecording)) return@pointerInteropFilter false
                                     when (it.action) {
                                         MotionEvent.ACTION_DOWN -> {
                                             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -549,7 +567,14 @@ fun SovereignMeshScreen(
                                                 isRecording = false
                                                 val file = voiceEngine.stopRecording()
                                                 if (file != null && sovereignSecret.isNotBlank()) {
-                                                    shadowMesh.sendSovereignVoice(file, sovereignSecret, activeGroupId)
+                                                    if(originalRoute)shadowMesh.sendSovereignVoice(file, sovereignSecret, activeGroupId)
+                                                    else{
+                                                        sendingNearby=true;transferProgress=0f
+                                                        shadowMesh.sendNearbyAttachment(null,file,sovereignSecret,activeGroupId,nearbyStatus.route,{transferProgress=it}){ok->
+                                                            sendingNearby=false;transferProgress=0f
+                                                            Toast.makeText(context,if(ok)"Voice note accepted by receiving group member" else "Voice transfer not confirmed",Toast.LENGTH_LONG).show()
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -572,7 +597,7 @@ fun SovereignMeshScreen(
                                             shadowMesh.sendNearbyText(attempted, sovereignSecret, activeGroupId, nearbyStatus.route) { ok ->
                                                 sendingNearby = false
                                                 if (ok && messageText == attempted) messageText = ""
-                                                Toast.makeText(context, if (ok) "Link write completed; receipt not verified" else "Nearby transfer failed; message retained", Toast.LENGTH_LONG).show()
+                                                Toast.makeText(context, if (ok) "Authenticated group receipt received" else "Receipt not verified; message retained (delivery uncertain)", Toast.LENGTH_LONG).show()
                                             }
                                         }
                                     }
