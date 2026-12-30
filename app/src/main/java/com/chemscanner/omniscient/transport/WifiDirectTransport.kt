@@ -6,6 +6,7 @@ import android.net.wifi.p2p.*
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.Looper
+import android.os.Build
 import androidx.core.content.ContextCompat
 import com.chemscanner.omniscient.security.NearbyFrames
 import com.chemscanner.omniscient.security.WireGuard
@@ -173,7 +174,7 @@ class WifiDirectTransport(
             runCatching {manager?.clearLocalServices(ch,null)}
             runCatching {manager?.cancelConnect(ch,null)}
             if(removeOwnGroup) runCatching {manager?.removeGroup(ch,null)}
-            runCatching {ch.close()}
+            if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) runCatching {ch.close()}
         }
         if(receiverRegistered)runCatching{context.unregisterReceiver(receiver)}
         channel=null
