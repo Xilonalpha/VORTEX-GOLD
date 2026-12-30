@@ -191,6 +191,12 @@ class ShadowMeshService @Inject constructor(
         if (currentSecret.length >= 4) syncPQKeys(currentSecret)
 
         observeSecretChanges()
+        scope.launch {
+            var previous=globalKnowledge.masterSovereignSecret.value
+            globalKnowledge.masterSovereignSecret.collect{next->
+                if(next!=previous){clearIndividual();calls.get().hangup();previous=next}
+            }
+        }
         monitorSatelliteConstellation()
 
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OMEGA-PQ-L5", false))
@@ -603,7 +609,7 @@ class ShadowMeshService @Inject constructor(
                         }
                     }
                     msg.startsWith("P6_MSG|") || msg.startsWith("P6_CALL|") -> {
-                        if(pubKey==null||secret!=globalKnowledge.masterSovereignSecret.value||nearbyRole!=0)return false
+                        if(nearby.status.value.route!=NearbyRoute.ORIGINAL||pubKey==null||secret!=globalKnowledge.masterSovereignSecret.value||nearbyRole!=0)return false
                         val parts=msg.split("|",limit=3)
                         if(parts.size!=3||parts[1]!=myNodeId)return false
                         val plain=synchronized(individualLock){individualReceiver?.open(senderId,Base64.decode(parts[2],Base64.NO_WRAP),System.currentTimeMillis())} ?:return false

@@ -55,7 +55,7 @@ class OpticalTransport(private val ui:MutableStateFlow<OpticalUi>,private val re
                         i=(i+1)%frames.size;delay(800)
                     }
                 }
-                try{withTimeoutOrNull(240000){reply.await()}}
+                try{withTimeoutOrNull(300000){reply.await()}}
                 finally{animation.cancelAndJoin()}
             }
         }finally{waiting=null;if(!closed)ui.value=OpticalUi(detail="Transfer ended")}

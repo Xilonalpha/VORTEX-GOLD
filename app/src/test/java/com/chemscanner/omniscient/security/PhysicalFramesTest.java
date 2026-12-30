@@ -15,13 +15,8 @@ public class PhysicalFramesTest {
         var receiver=new PhysicalFrames.Receiver();byte[] done=null;
         for(int i=frames.length-1;i>=0;i--){
             String code="VG6D:"+Base64.getEncoder().encodeToString(frames[i]);
-            var matrix=new QRCodeWriter().encode(code,BarcodeFormat.QR_CODE,512,512,
-                Map.of(EncodeHintType.MARGIN,4,EncodeHintType.ERROR_CORRECTION,ErrorCorrectionLevel.M));
-            int[] pixels=new int[matrix.getWidth()*matrix.getHeight()];
-            for(int y=0;y<matrix.getHeight();y++)for(int x=0;x<matrix.getWidth();x++)
-                pixels[y*matrix.getWidth()+x]=matrix.get(x,y)?0xff000000:0xffffffff;
-            String decoded=new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(
-                new RGBLuminanceSource(matrix.getWidth(),matrix.getHeight(),pixels)))).getText();
+            int[] pixels=OpticalQrCodec.render(code);
+            String decoded=OpticalQrCodec.decode(new RGBLuminanceSource(OpticalQrCodec.SIZE,OpticalQrCodec.SIZE,pixels));
             assertEquals(code,decoded);
             done=receiver.accept(Base64.getDecoder().decode(decoded.substring(5)),200);
         }
@@ -40,7 +35,7 @@ public class PhysicalFramesTest {
         assertArrayEquals(data,done[0]);
     }
     @Test public void badFramesAndDuplicates(){
-        var r=new PhysicalFrames.Receiver();byte[] data=new byte[1100];new Random(1).nextBytes(data);
+        var r=new PhysicalFrames.Receiver();byte[] data=new byte[600];new Random(1).nextBytes(data);
         var f=PhysicalFrames.split(data);byte[] bad=f[0].clone();bad[30]^=1;
         assertNull(r.accept(bad,5));assertEquals(0,r.received());
         assertNull(r.accept(f[1],5));assertNull(r.accept(f[1],6));assertEquals(1,r.received());

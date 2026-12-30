@@ -8,7 +8,7 @@ import java.util.zip.CRC32;
 /** Bounded unordered data frames shared by the acoustic and screen/camera routes. 
  * CRC detects transmission errors; the application verifies authentication separately. */
 public final class PhysicalFrames {
-    public static final int MAX = 65536, CHUNK = 512, HEADER = 28, MAX_FRAME = HEADER + CHUNK;
+    public static final int MAX = 65536, CHUNK = 256, HEADER = 28, MAX_FRAME = HEADER + CHUNK;
     private static final int MAGIC = 0x56365048;
     private PhysicalFrames() {}
     public static byte[] digest(byte[] d) {

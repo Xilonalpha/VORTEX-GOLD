@@ -27,7 +27,7 @@ fun CallPanel(service:DirectCallService,peer:String?,enabled:Boolean){
     var video by remember{mutableStateOf(false)}
     val launcher=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){ grants->
         if(grants.values.all{it}&&grants.isNotEmpty()){
-            if(pending=="answer")service.answer() else if(pending.isNotEmpty()&&pending==peer&&enabled)service.start(pending,video)
+            if(pending=="answer"&&enabled)service.answer() else if(pending.isNotEmpty()&&pending==peer&&enabled)service.start(pending,video)
         }
         pending=""
     }
@@ -46,7 +46,7 @@ fun CallPanel(service:DirectCallService,peer:String?,enabled:Boolean){
         Column(Modifier.fillMaxWidth().padding(4.dp)){
             Text("${s.phase.uppercase()} · ${s.peer} · local WebRTC")
             Row(horizontalArrangement=Arrangement.spacedBy(4.dp)){
-                if(s.phase=="ringing")OutlinedButton(onClick={request("answer",s.video)}){Text("Accept")}
+                if(s.phase=="ringing")OutlinedButton(enabled=enabled,onClick={request("answer",s.video)}){Text("Accept")}
                 OutlinedButton(onClick={service.hangup()}){Text(if(s.phase=="ringing")"Reject" else "Hang up")}
                 if(s.phase=="connected"){OutlinedButton(onClick={service.mute()}){Text(if(s.muted)"Unmute" else "Mute")}
                     if(s.video)OutlinedButton(onClick={service.camera()}){Text(if(s.camera)"Camera off" else "Camera on")}}

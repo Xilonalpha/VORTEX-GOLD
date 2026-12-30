@@ -46,6 +46,16 @@ public class NearbyFramesTest {
         byte[] signature=signer.generateSignature(ciphertext);
         byte[] body=WireGuard.fields(iv,enc.getEncapsulation(),ciphertext,signature);
         byte[] batch=NearbyFrames.encode(((org.bouncycastle.pqc.crypto.crystals.dilithium.DilithiumPublicKeyParameters)pair.getPublic()).getEncoded(),body);
+        // Exact real PQ/AES/signature batch through actual generated QR images first.
+        PhysicalFrames.Receiver optical=new PhysicalFrames.Receiver();
+        byte[] opticalBatch=null;
+        for(byte[] physical:PhysicalFrames.split(batch)){
+            String encoded="VG6D:"+Base64.getEncoder().encodeToString(physical);
+            int[] pixels=OpticalQrCodec.render(encoded);
+            String read=OpticalQrCodec.decode(new com.google.zxing.RGBLuminanceSource(OpticalQrCodec.SIZE,OpticalQrCodec.SIZE,pixels));
+            opticalBatch=optical.accept(Base64.getDecoder().decode(read.substring(5)),200);
+        }
+        assertArrayEquals(batch,opticalBatch);
         byte[] received=null;
         NearbyFrames.Receiver receiver=new NearbyFrames.Receiver();
         for(int offset=0;offset<batch.length;){

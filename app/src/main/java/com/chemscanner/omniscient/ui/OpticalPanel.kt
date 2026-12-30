@@ -17,6 +17,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.chemscanner.omniscient.transport.NearbyTransportHub
 import com.google.zxing.*
+import com.chemscanner.omniscient.security.OpticalQrCodec
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import java.util.concurrent.Executors
@@ -33,15 +34,14 @@ fun OpticalPanel(hub:NearbyTransportHub){
             if(state.mode=="send"||state.mode=="scan") OutlinedButton(onClick={hub.stop()}){Text("Cancel link")}
         }
         if(state.mode=="send"||state.mode=="receipt"){
-            val bitmap=remember(state.code){
-                runCatching{
-                    val m=QRCodeWriter().encode(state.code,BarcodeFormat.QR_CODE,512,512,
-                        mapOf(EncodeHintType.MARGIN to 4,EncodeHintType.ERROR_CORRECTION to com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M))
-                    val pixels=IntArray(m.width*m.height){i->if(m[i%m.width,i/m.width]) android.graphics.Color.BLACK else android.graphics.Color.WHITE}
-                    Bitmap.createBitmap(pixels,m.width,m.height,Bitmap.Config.ARGB_8888)
-                }.getOrNull()
+            val bitmap by produceState<Bitmap?>(null,state.code){
+                value=null
+                value=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default){runCatching{
+                    val pixels=OpticalQrCodec.render(state.code)
+                    Bitmap.createBitmap(pixels,OpticalQrCodec.SIZE,OpticalQrCodec.SIZE,Bitmap.Config.ARGB_8888)
+                }.getOrNull()}
             }
-            if(bitmap!=null)Image(bitmap.asImageBitmap(),"Encrypted optical frame",Modifier.size(230.dp))
+            bitmap?.let{Image(it.asImageBitmap(),"Encrypted optical frame",Modifier.size(260.dp))}
         }else if(state.mode=="scan")OpticalCamera(hub::opticalAccept,Modifier.fillMaxWidth().height(220.dp))
     }
 }
@@ -66,8 +66,8 @@ private fun OpticalCamera(onCode:(String)->Unit,modifier:Modifier){
                 val offset=buf.position()
                 for(row in 0 until h)for(col in 0 until w)y[row*w+col]=buf.get(offset+row*plane.rowStride+col*plane.pixelStride)
                 val src=PlanarYUVLuminanceSource(y,w,h,0,0,w,h,false)
-                val result=MultiFormatReader().decode(BinaryBitmap(HybridBinarizer(src)),mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
-                ContextCompat.getMainExecutor(context).execute{if(!disposed)callback(result.text)}
+                val result=OpticalQrCodec.decode(src)
+                ContextCompat.getMainExecutor(context).execute{if(!disposed)callback(result)}
             }catch(_:Exception){}finally{image.close()}
         }
         future.addListener({
