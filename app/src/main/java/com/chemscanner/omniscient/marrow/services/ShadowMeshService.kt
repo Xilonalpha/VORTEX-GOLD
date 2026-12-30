@@ -112,6 +112,7 @@ class ShadowMeshService @Inject constructor(
             for (item in incomingQueue) {
                 if (!isGhostModeActive) continue
                 for (packet in item.packets) {
+                    if (!isGhostModeActive) break
                     unwrapSteganography(packet)?.let { handlePQ(it, item.senderIp) }
                 }
             }
@@ -193,6 +194,7 @@ class ShadowMeshService @Inject constructor(
     fun deactivateShadowMesh() {
         isGhostModeActive = false
         nearby.stop()
+        while (incomingQueue.tryReceive().isSuccess) { }
         identityHeartbeatJob?.cancel()
         p2pEngine.get().stopEngine()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
@@ -236,7 +238,7 @@ class ShadowMeshService @Inject constructor(
     fun sendNearbyText(text: String, secret: String, groupId: String?, route: NearbyRoute, done: (Boolean) -> Unit) {
         scope.launch {
             val sent = nearbySendLock.withLock {
-                if (!isGhostModeActive || route == NearbyRoute.ORIGINAL || !WireGuard.validSecret(secret)) return@withLock false
+                if (!isGhostModeActive || route == NearbyRoute.ORIGINAL || secret.length < 4) return@withLock false
                 val identity = getIdentityPacket(secret) ?: return@withLock false
                 val message = encrypt("G_MSG|${groupId ?: "GLOBAL"}|$text", secret)
                 if (message == "ERROR_ENCRYPTING") return@withLock false

@@ -37,6 +37,8 @@ class WifiDirectTransport(
     private var connection: Job? = null
     private var endpoint: String? = null
     private var connecting = false
+    private var servicePublished = false
+    private var groupObserved = false
     private var discovery: Job? = null
     private val instance = "VORTEX-"+UUID.randomUUID().toString().take(8)
     private fun state(detail: String, ready: Boolean = socket?.isConnected == true && socket?.isClosed == false) {
@@ -79,6 +81,7 @@ class WifiDirectTransport(
             mgr.addLocalService(ch,WifiP2pDnsSdServiceInfo.newInstance(instance,SERVICE_TYPE,mapOf("protocol" to "R04","port" to PORT.toString())),action({
                 mgr.clearServiceRequests(ch,action({
                     mgr.addServiceRequest(ch,WifiP2pDnsSdServiceRequest.newInstance(SERVICE_TYPE),action({
+                        servicePublished=true
                         discovery=scope.launch {
                             while(isActive) {
                                 if(!connecting && endpoint==null) mgr.discoverServices(ch,action({state("Discovering nearby VORTEX",false)}))
@@ -89,7 +92,6 @@ class WifiDirectTransport(
                 }))
             }))
         }))
-        mgr.requestConnectionInfo(ch) { if(!closed) onConnectionInfoAvailable(it) }
     }
     override fun select(id:String) {
         val ch=channel ?: return
@@ -100,11 +102,14 @@ class WifiDirectTransport(
         scope.launch { delay(30000); if(connecting && endpoint==null) {connecting=false;manager?.cancelConnect(ch,action());state("Connection timed out",false)} }
     }
     private fun onConnectionInfoAvailable(info:WifiP2pInfo) {
+        if (!servicePublished) return
         if(!info.groupFormed) {
+            groupObserved=false
             if(endpoint!=null) {stopConnection();connecting=false;chosen=null;state("Group disconnected",false)}
             return
         }
         val host=info.groupOwnerAddress ?: return
+        groupObserved=true
         val owner=info.isGroupOwner
         val key="$owner:${host.hostAddress}"
         if(endpoint==key && connection?.isActive==true) return
@@ -159,6 +164,7 @@ class WifiDirectTransport(
         runCatching {socket?.close()};socket=null;endpoint=null
     }
     override fun close() {
+        val removeOwnGroup=groupObserved || connecting || chosen!=null
         closed=true;discovery?.cancel();stopConnection();scope.cancel()
         val ch=channel
         if(ch!=null) {
@@ -166,7 +172,7 @@ class WifiDirectTransport(
             runCatching {manager?.clearServiceRequests(ch,null)}
             runCatching {manager?.clearLocalServices(ch,null)}
             runCatching {manager?.cancelConnect(ch,null)}
-            if(connecting || chosen!=null) runCatching {manager?.removeGroup(ch,null)}
+            if(removeOwnGroup) runCatching {manager?.removeGroup(ch,null)}
             runCatching {ch.close()}
         }
         if(receiverRegistered)runCatching{context.unregisterReceiver(receiver)}

@@ -61,7 +61,8 @@ class NearbyTransportHub(private val context: Context, private val incoming: (By
             }
             adapter?.start()
         } catch(e: Exception) {
-            adapter?.close(); adapter = null
+            generation++
+            runCatching { adapter?.close() }; adapter = null
             _status.value = NearbyStatus(route,"Unavailable: ${e.javaClass.simpleName}")
         }
     }
