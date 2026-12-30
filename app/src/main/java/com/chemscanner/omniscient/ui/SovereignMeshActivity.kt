@@ -223,6 +223,7 @@ fun SovereignMeshScreen(
     val ntnRoute = nearbyStatus.route==NearbyRoute.SATELLITE || nearbyStatus.route==NearbyRoute.INTERNET_TEST
     val ntnQueued by shadowMesh.ntnQueued.collectAsState()
     val omniRoute=nearbyStatus.route==NearbyRoute.AUTO_LOCAL
+    val relayQueued by shadowMesh.relayQueued.collectAsState()
     val omniQueued by shadowMesh.omniQueued.collectAsState()
     val queuedRoute=ntnRoute||omniRoute
     val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || queuedRoute || nearbyStatus.route==NearbyRoute.SATELLITE_MULTICAST
@@ -576,7 +577,7 @@ fun SovereignMeshScreen(
                     if (nearbyStatus.route == NearbyRoute.OPTICAL) OpticalPanel(shadowMesh.nearby)
                     if(omniRoute)Text("Queued: $omniQueued • max 512 UTF-8 bytes • 24h sealed queue",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
                     if(ntnRoute)Text("Queued: $ntnQueued • max 512 UTF-8 bytes • 24h sealed queue • public test relay",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
-                    Text(if(omniRoute)"Automatic Wi-Fi Direct / BLE • local only • group receipt • no server • room key min 16 characters" else if(ntnRoute)"Experimental test only • explicit authorized network • receipt required" else if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
+                    Text(if(omniRoute)"Automatic Wi-Fi Direct / BLE / Aware • local only • group ACK or signed private ACK • no server" else if(ntnRoute)"Experimental test only • explicit authorized network • receipt required" else if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
                         color = Color.Gray, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 }
 
@@ -585,6 +586,7 @@ fun SovereignMeshScreen(
                     TextButton(onClick={if(!torManager.openTorApp())Toast.makeText(context,"Optional Orbot app not installed",Toast.LENGTH_SHORT).show()}){Text("Open Tor")}
                     Text(torDetail,fontSize=10.sp,color=Color.Gray,modifier=Modifier.weight(1f))
                 }
+                if(omniRoute)Text("Private relay pending: $relayQueued • encrypted carry-forward in master room",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
                 if(individualPeer!=null)Text("Peer ID: $individualPeer • compare on both devices",fontSize=10.sp,color=Color.Cyan,modifier=Modifier.padding(horizontal=8.dp))
                 CallPanel(directCalls,individualPeer,originalRoute&&!shadowLinkActive&&!isRecording)
                 if (licenseType == "TRIAL") {
@@ -724,6 +726,14 @@ fun SovereignMeshScreen(
                                                 if(ok&&messageText==attempted)messageText=""
                                                 Toast.makeText(context,if(ok)"Queued securely; not delivered yet" else "Queue full, text too long or strong room secret required",Toast.LENGTH_LONG).show()
                                             }
+                                        } else if (omniRoute && individualPeer!=null) {
+                                            val attempted=messageText
+                                            sendingNearby=true
+                                            shadowMesh.enqueueRelayText(attempted,individualPeer,sovereignSecret){ok->
+                                                sendingNearby=false
+                                                if(ok&&messageText==attempted)messageText=""
+                                                Toast.makeText(context,if(ok)"Private ciphertext queued; awaiting signed recipient ACK" else "Recipient card unavailable, queue full or invalid key",Toast.LENGTH_LONG).show()
+                                            }
                                         } else if (individualPeer!=null) {
                                             val attempted=messageText
                                             sendingNearby=true
@@ -746,7 +756,7 @@ fun SovereignMeshScreen(
                                         }
                                     }
                                 },
-                                enabled = !sendingNearby && (if(queuedRoute) individualPeer==null && sovereignSecret.length>=16 && messageText.toByteArray(Charsets.UTF_8).size<=NtnPolicy.MAX_TEXT else sovereignSecret.length >= 4 && (originalRoute || nearbyStatus.ready))
+                                enabled = !sendingNearby && (if(queuedRoute) (individualPeer==null||omniRoute) && sovereignSecret.length>=16 && messageText.toByteArray(Charsets.UTF_8).size<=NtnPolicy.MAX_TEXT else sovereignSecret.length >= 4 && (originalRoute || nearbyStatus.ready))
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (sovereignSecret.length >= 4) Color.Cyan else Color.Gray)
                             }
@@ -892,7 +902,10 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
                         Text(text = timeStr, color = Color.Gray.copy(alpha = 0.7f), fontSize = 9.sp)
                         if (!isIncoming && !isSystem) {
                             Spacer(Modifier.width(4.dp))
-                            if(event.module=="MESH_SEND_ACK"){
+                            if(event.module=="MESH_SEND_SIGNED"){
+                                Icon(Icons.Default.Check, "Signed recipient receipt", tint = Color.Green, modifier = Modifier.size(12.dp))
+                                Text(" SIGNED ACK",color=Color.Green,fontSize=9.sp)
+                            }else if(event.module=="MESH_SEND_ACK"){
                                 Icon(Icons.Default.Check, "Authenticated group receipt", tint = Color.Green, modifier = Modifier.size(12.dp))
                                 Text(" ACK",color=Color.Green,fontSize=9.sp)
                             }else Text("Submitted • unconfirmed",color=Color.Gray,fontSize=9.sp)

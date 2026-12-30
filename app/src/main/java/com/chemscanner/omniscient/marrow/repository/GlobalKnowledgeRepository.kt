@@ -206,7 +206,7 @@ class GlobalKnowledgeRepository @Inject constructor(
             _events.update { (it + event).takeLast(500) }
             
             val visibleModules = listOf(
-                "DECRYPTOR", "MESH_SEND", "MESH_SEND_ACK", "SYSTEM", "FILE_TRANSFER", 
+                "DECRYPTOR", "MESH_SEND", "MESH_SEND_ACK", "MESH_SEND_SIGNED", "SYSTEM", "FILE_TRANSFER", 
                 "VOICE_RECV", "VOICE_SEND", "FILE_RECV", "FILE_SEND", 
                 "QUANTUM_AI", "SATCOM", "TIME_SYNC", "SHADOW_MESH", 
                 "SECURITY", "STEALTH_GRID"
@@ -216,7 +216,7 @@ class GlobalKnowledgeRepository @Inject constructor(
                 _chatMessages.update { (it + event).takeLast(200) }
             }
 
-            if (!listOf("DECRYPTOR", "MESH_SEND", "MESH_SEND_ACK", "QUANTUM_AI").contains(module)) {
+            if (!listOf("DECRYPTOR", "MESH_SEND", "MESH_SEND_ACK", "MESH_SEND_SIGNED", "QUANTUM_AI").contains(module)) {
                 try { systemEventDao.insert(event) } catch (_: Exception) {}
             }
         }
@@ -246,7 +246,7 @@ class GlobalKnowledgeRepository @Inject constructor(
     fun purgeShadowHistory() {
         scope.launch {
             _chatMessages.value = emptyList()
-            _events.update { it.filter { e -> !listOf("DECRYPTOR", "MESH_SEND", "MESH_SEND_ACK", "QUANTUM_AI").contains(e.module) } }
+            _events.update { it.filter { e -> !listOf("DECRYPTOR", "MESH_SEND", "MESH_SEND_ACK", "MESH_SEND_SIGNED", "QUANTUM_AI").contains(e.module) } }
         }
     }
 

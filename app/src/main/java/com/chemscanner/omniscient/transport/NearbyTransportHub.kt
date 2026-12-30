@@ -103,11 +103,11 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
         }
     }
     fun select(id: String) { adapter?.select(id) }
-    suspend fun send(route: NearbyRoute, batch: ByteArray): ByteArray? = sendLock.withLock {
+    suspend fun send(route: NearbyRoute, batch: ByteArray, spread:Boolean=false): ByteArray? = sendLock.withLock {
         val link = adapter ?: return@withLock null
         if(_status.value.route != route || !_status.value.ready) return@withLock null
         _status.value = _status.value.copy(busy=true)
-        try { link.send(batch) }
+        try { if(spread&&link is OmniLocalTransport)link.sendSpread(batch) else link.send(batch) }
         finally { if(adapter === link) _status.value = _status.value.copy(busy=false) }
     }
     @Synchronized fun stop() {

@@ -58,11 +58,18 @@ class OmniLocalTransport(private val context:Context,private val wifiAllowed:Boo
             }
         }
     }
-    override suspend fun send(batch:ByteArray):ByteArray? {
+    private var spreadIndex=0
+    override suspend fun send(batch:ByteArray):ByteArray? = sendInternal(batch,false)
+    suspend fun sendSpread(batch:ByteArray):ByteArray? = sendInternal(batch,true)
+    private suspend fun sendInternal(batch:ByteArray,spread:Boolean):ByteArray? {
         val session=room()
         if(closed||session.second.length<16)return null
         val options=OmniRoutePlan.candidates(wifi!=null,ws.ready,ble!=null,bs.peers.isNotEmpty(),preferBle,aware!=null,aws.peers.isNotEmpty())
-        for(option in options){
+        val ordered=if(spread&&options.isNotEmpty()){
+            val shift=spreadIndex%options.size;spreadIndex=(spreadIndex+1)%3
+            options.drop(shift)+options.take(shift)
+        }else options
+        for(option in ordered){
             if(closed||room()!=session)return null
             val adapter=when(option){
                 OmniRoutePlan.Link.WIFI_DIRECT -> wifi
@@ -79,11 +86,11 @@ class OmniLocalTransport(private val context:Context,private val wifiAllowed:Boo
             val receipt=try{adapter.send(batch)}catch(e:CancellationException){throw e}catch(_:Exception){null}
             if(closed||room()!=session)return null
             if(runCatching{NearbyReceipt.matches(session.second,batch,receipt)}.getOrDefault(false)){
-                preferBle=option==OmniRoutePlan.Link.BLE
-                state("Authenticated group receipt via "+option.name)
+                if(!spread)preferBle=option==OmniRoutePlan.Link.BLE
+                state((if(spread)"Relay custody (not final ACK) via " else "Authenticated group receipt via ")+option.name)
                 return receipt
             }
-            preferBle=option==OmniRoutePlan.Link.WIFI_DIRECT
+            if(!spread)preferBle=option==OmniRoutePlan.Link.WIFI_DIRECT
             state("No verified receipt via "+option.name)
         }
         return null

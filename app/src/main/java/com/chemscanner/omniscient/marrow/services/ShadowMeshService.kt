@@ -10,6 +10,8 @@ import com.chemscanner.omniscient.security.IndividualRatchet
 import com.chemscanner.omniscient.security.OriginalOmegaCodec
 import com.chemscanner.omniscient.security.NearbyFrames
 import com.chemscanner.omniscient.security.NearbyReceipt
+import com.chemscanner.omniscient.security.RelayPacket
+import com.chemscanner.omniscient.transport.RelayLocalStore
 import com.chemscanner.omniscient.security.NearbyTransfers
 import com.chemscanner.omniscient.transport.NearbyTransportHub
 import com.chemscanner.omniscient.transport.NearbyRoute
@@ -90,14 +92,14 @@ class ShadowMeshService @Inject constructor(
     val ntnQueued=_ntnQueued.asStateFlow()
     private fun ntnRoom():Pair<String,String>{
         val group=globalKnowledge.activeGroupId.value
-        if(group!=null&&!group.startsWith("GRP_"))return "GLOBAL" to ""
+        if(group!=null&&!group.startsWith("GRP_"))return "GLOBAL" to if(nearby.status.value.route==NearbyRoute.AUTO_LOCAL)globalKnowledge.masterSovereignSecret.value else ""
         return (group?:"GLOBAL") to globalKnowledge.activeSovereignSecret.value
     }
     private fun isNtn(route:NearbyRoute)=route==NearbyRoute.SATELLITE||route==NearbyRoute.INTERNET_TEST
     private fun isQueued(route:NearbyRoute)=isNtn(route)||route==NearbyRoute.AUTO_LOCAL
     private val _omniQueued=MutableStateFlow(0)
     val omniQueued=_omniQueued.asStateFlow()
-    val nearby = NearbyTransportHub(context,::ntnRoom) { batch ->
+    val nearby:NearbyTransportHub = NearbyTransportHub(context,::ntnRoom) { batch ->
         if (!isGhostModeActive) null else try {
             val frames = NearbyFrames.decode(batch)
             val reply = CompletableDeferred<ByteArray?>()
@@ -105,6 +107,88 @@ class ShadowMeshService @Inject constructor(
             else withTimeoutOrNull(18000){reply.await()}
         } catch(e: CancellationException){throw e}
         catch(_:Exception){null}
+    }
+    private val relayLock=Any()
+    private var relayStore:RelayLocalStore?=null
+    private val relayShown=LinkedHashSet<String>()
+    private val relayCardsShown=LinkedHashSet<String>()
+    private val _relayQueued=MutableStateFlow(0)
+    val relayQueued=_relayQueued.asStateFlow()
+    private fun relayRoom(secret:String):Boolean {
+        return isGhostModeActive&&nearby.status.value.route==NearbyRoute.AUTO_LOCAL&&
+            globalKnowledge.activeGroupId.value?.startsWith("GRP_")!=true&&
+            secret.length>=16&&secret==globalKnowledge.masterSovereignSecret.value
+    }
+    private fun relay(secret:String,now:Long):RelayLocalStore {
+        check(relayRoom(secret))
+        return relayStore?.takeIf{it.matches(secret)} ?: RelayLocalStore(context,secret,now).also{relayStore=it;relayShown.clear();relayCardsShown.clear()}
+    }
+    private fun showRelay(store:RelayLocalStore,now:Long){
+        val entries=store.ledger.entries(now)
+        _relayQueued.value=entries.count{it.packet.kind==RelayPacket.DATA&&it.packet.from==myNodeId&&!it.delivered}
+        val liveIds=entries.map{it.packet.id()}.toSet()
+        relayShown.retainAll(liveIds);relayCardsShown.retainAll(liveIds)
+        for(e in entries){
+            val p=e.packet
+            if(p.kind==RelayPacket.CARD&&p.from!=myNodeId&&relayCardsShown.add(p.id())){
+                blockchainNotary.registerNodeIdentity(p.from,Base64.encodeToString(p.publicKey(),Base64.NO_WRAP))
+            }
+            if(p.kind==RelayPacket.DATA&&e.delivered&&e.text.isNotEmpty()&&relayShown.add(p.id())){
+                if(p.from==myNodeId)globalKnowledge.logEvent("MESH_SEND_SIGNED",e.text,2,p.to,myNodeId)
+                else if(p.to==myNodeId){globalKnowledge.logEvent("DECRYPTOR",e.text,5,myNodeId,p.from);sendIncomingNotification(p.from,e.text)}
+            }
+        }
+    }
+    fun enqueueRelayText(text:String,peer:String,secret:String,done:(Boolean)->Unit){
+        scope.launch{
+            val ok=runCatching{synchronized(relayLock){
+                if(!relayRoom(secret)||text.isBlank()||text.toByteArray(Charsets.UTF_8).size>RelayPacket.MAX_TEXT)return@synchronized false
+                val now=System.currentTimeMillis();val store=relay(secret,now)
+                val card=store.ledger.card(peer,now)?:return@synchronized false
+                val packet=RelayPacket.data(store.room,now,requireNotNull(myDilithiumPublicKey),requireNotNull(myDilithiumPrivateKey),card,text.toByteArray(Charsets.UTF_8))
+                store.ledger.admit(packet,text,null,now).also{showRelay(store,now)}
+            }}.getOrDefault(false)
+            withContext(Dispatchers.Main){done(ok)}
+        }
+    }
+    private fun receiveRelay(encoded:String,secret:String):Boolean=synchronized(relayLock){
+        if(!relayRoom(secret)||encoded.length>RelayPacket.MAX_PACKET*2)return@synchronized false
+        val now=System.currentTimeMillis();val store=relay(secret,now)
+        val p=RelayPacket.parse(Base64.decode(encoded,Base64.NO_WRAP),store.room,now)
+        if(store.ledger.contains(p,now))return@synchronized true
+        if(p.from==myNodeId)return@synchronized false
+        val result=if(p.kind==RelayPacket.DATA&&p.to==myNodeId){
+            val text=p.open(myNodeId,store.key).toString(Charsets.UTF_8)
+            if(text.isBlank())return@synchronized false
+            val ack=RelayPacket.ack(p,now,requireNotNull(myDilithiumPublicKey),requireNotNull(myDilithiumPrivateKey))
+            store.ledger.admit(p,text,ack,now)
+        }else store.ledger.admit(p,"",null,now)
+        if(result)showRelay(store,now)
+        result
+    }
+    private suspend fun relayDrainLoop(){
+        while(currentCoroutineContext().isActive){
+            try{
+                val secret=globalKnowledge.masterSovereignSecret.value
+                if(relayRoom(secret)){
+                    val packet=synchronized(relayLock){
+                        val now=System.currentTimeMillis();val store=relay(secret,now)
+                        val card=store.ledger.card(myNodeId,now)
+                        if(card==null||now-card.created>900000L){
+                            val fresh=RelayPacket.card(store.room,now,requireNotNull(myDilithiumPublicKey),requireNotNull(myDilithiumPrivateKey),store.key.publicKey)
+                            store.ledger.admit(fresh,"",null,now)
+                        }
+                        showRelay(store,now)
+                        if(nearby.status.value.ready)store.ledger.next(now) else null
+                    }
+                    if(packet!=null)nearbySendLock.withLock{
+                        if(relayRoom(secret))reliableSend("P75_RELAY|"+Base64.encodeToString(packet.encoded(),Base64.NO_WRAP),secret,NearbyRoute.AUTO_LOCAL)
+                    }
+                }else _relayQueued.value=0
+                delay(5000)
+            }catch(e:CancellationException){throw e}
+            catch(_:Exception){delay(10000)}
+        }
     }
     private val nearbySendLock = kotlinx.coroutines.sync.Mutex()
     private val liveVoicePending = java.util.concurrent.atomic.AtomicInteger(0)
@@ -188,6 +272,7 @@ class ShadowMeshService @Inject constructor(
         loadIdentity()
         scope.launch { runCatching { ntnStore.received(System.currentTimeMillis()).forEach { globalKnowledge.logEvent("DECRYPTOR",it.text,5,it.target,it.sender) } } }
         scope.launch { ntnDrainLoop() }
+        scope.launch { relayDrainLoop() }
         scope.launch {
             for (item in incomingQueue) {
                 if (!isGhostModeActive) {item.receipt?.complete(null);continue}
@@ -299,6 +384,7 @@ class ShadowMeshService @Inject constructor(
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
         peerPublicKeys.clear()
         clearIndividual()
+        synchronized(relayLock){relayStore=null;relayShown.clear();relayCardsShown.clear();_relayQueued.value=0}
         authenticatedReplay.clear()
         globalKnowledge.logEvent("SECURITY", "OMEGA Disengaged - RAM Purged", 5)
     }
@@ -337,6 +423,7 @@ class ShadowMeshService @Inject constructor(
 
     private suspend fun reliableSend(payload:String,secret:String,route:NearbyRoute):Boolean {
         if(!isGhostModeActive || route==NearbyRoute.ORIGINAL || nearby.status.value.route!=route || secret.length<4)return false
+        if(payload.startsWith("P75_RELAY|")&&!relayRoom(secret))return false
         val compact=isQueued(route)
         val identity=getIdentityPacket(secret,compact) ?: return false
         val message=encrypt(payload,secret,compact)
@@ -344,7 +431,8 @@ class ShadowMeshService @Inject constructor(
         val batch=NearbyFrames.encodeReliable(identity.toByteArray(Charsets.UTF_8),message.toByteArray(Charsets.UTF_8))
         repeat(if(compact)1 else 2){
             if(!isGhostModeActive || nearby.status.value.route!=route)return false
-            val tag=nearby.send(route,batch)
+            if(payload.startsWith("P75_RELAY|")&&!relayRoom(secret))return false
+            val tag=nearby.send(route,batch,payload.startsWith("P75_RELAY|"))
             if(NearbyReceipt.matches(secret,batch,tag))return true
             delay(600)
         }
@@ -628,7 +716,7 @@ class ShadowMeshService @Inject constructor(
 
                 val msg = rawMsg.substringAfter("] ")
                 if(nearbyRole==1 && !msg.startsWith(HEARTBEAT_PREFIX))return false
-                if(nearbyRole==2 && !(msg.startsWith("G_MSG|") || msg.startsWith("N5_CHUNK|") || msg.startsWith("G_NTN|")))return false
+                if(nearbyRole==2 && !(msg.startsWith("G_MSG|") || msg.startsWith("N5_CHUNK|") || msg.startsWith("G_NTN|") || msg.startsWith("P75_RELAY|")))return false
                 // Bootstrap identity only from a correctly signed encrypted heartbeat.
                 if (pubKey == null) {
                     if (!msg.startsWith(HEARTBEAT_PREFIX)) continue
@@ -651,6 +739,9 @@ class ShadowMeshService @Inject constructor(
                         if(!transferReceiver.accept(senderId,msg,android.os.SystemClock.elapsedRealtime()){kind,name,data ->
                             saveNearbyAttachment(kind,name,data,senderId)
                         })return false
+                    }
+                    msg.startsWith("P75_RELAY|") -> {
+                        if(nearbyRole!=2||!receiveRelay(msg.substringAfter("|"),secret))return false
                     }
                     msg.startsWith("G_NTN|") -> {
                         if(nearbyRole!=2)return false
