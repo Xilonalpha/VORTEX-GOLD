@@ -7,6 +7,11 @@ import android.app.PendingIntent
 import android.content.Context
 import com.chemscanner.omniscient.security.WireGuard
 import com.chemscanner.omniscient.security.OriginalOmegaCodec
+import com.chemscanner.omniscient.security.NearbyFrames
+import com.chemscanner.omniscient.transport.NearbyTransportHub
+import com.chemscanner.omniscient.transport.NearbyRoute
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.withLock
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -65,6 +70,16 @@ class ShadowMeshService @Inject constructor(
     private var identityHeartbeatJob: Job? = null
     private val messageDeduplicator = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val authenticatedReplay = WireGuard.ReplayCache(16384)
+    private data class Incoming(val packets: List<String>, val senderIp: String?)
+    private val incomingQueue = Channel<Incoming>(32)
+    val nearby = NearbyTransportHub(context) { batch ->
+        if (isGhostModeActive) runCatching {
+            val frames = NearbyFrames.decode(batch)
+            incomingQueue.trySend(Incoming(frames.map { it.toString(Charsets.UTF_8) }, null))
+        }
+    }
+    private val nearbySendLock = kotlinx.coroutines.sync.Mutex()
+
 
     private lateinit var myNodeId: String
 
@@ -93,6 +108,14 @@ class ShadowMeshService @Inject constructor(
         Security.removeProvider("BC")
         Security.addProvider(BouncyCastleProvider())
         loadIdentity()
+        scope.launch {
+            for (item in incomingQueue) {
+                if (!isGhostModeActive) continue
+                for (packet in item.packets) {
+                    unwrapSteganography(packet)?.let { handlePQ(it, item.senderIp) }
+                }
+            }
+        }
         createNotificationChannel()
 
         val currentSecret = globalKnowledge.activeSovereignSecret.value.trim()
@@ -128,7 +151,7 @@ class ShadowMeshService @Inject constructor(
             .setAutoCancel(true)
             .build()
 
-        (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(System.currentTimeMillis().toInt(), notification)
+        runCatching { (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(System.currentTimeMillis().toInt(), notification) }
     }
 
     private fun loadIdentity() {
@@ -169,6 +192,7 @@ class ShadowMeshService @Inject constructor(
 
     fun deactivateShadowMesh() {
         isGhostModeActive = false
+        nearby.stop()
         identityHeartbeatJob?.cancel()
         p2pEngine.get().stopEngine()
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
@@ -188,7 +212,9 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendSovereignMessage(text: String, secret: String, useLiFi: Boolean = false, useHelios: Boolean = false, groupId: String? = null) {
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
         scope.launch {
+            if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             delay(random.nextInt(250).toLong())
 
             val targetId = groupId ?: "GLOBAL"
@@ -207,8 +233,29 @@ class ShadowMeshService @Inject constructor(
         }
     }
 
-    fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
+    fun sendNearbyText(text: String, secret: String, groupId: String?, route: NearbyRoute, done: (Boolean) -> Unit) {
         scope.launch {
+            val sent = nearbySendLock.withLock {
+                if (!isGhostModeActive || route == NearbyRoute.ORIGINAL || !WireGuard.validSecret(secret)) return@withLock false
+                val identity = getIdentityPacket(secret) ?: return@withLock false
+                val message = encrypt("G_MSG|${groupId ?: "GLOBAL"}|$text", secret)
+                if (message == "ERROR_ENCRYPTING") return@withLock false
+                try {
+                    val batch = NearbyFrames.encode(identity.toByteArray(Charsets.UTF_8), message.toByteArray(Charsets.UTF_8))
+                    if (!nearby.send(route, batch)) return@withLock false
+                    globalKnowledge.logEvent("MESH_SEND", text, 2, groupId ?: "GLOBAL", myNodeId)
+                    true
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { false }
+            }
+            withContext(Dispatchers.Main) { done(sent) }
+        }
+    }
+
+    fun sendSovereignFile(uri: Uri, secret: String, groupId: String?, onProgress: (Float) -> Unit) {
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
+        scope.launch {
+            if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
                 val bytes = context.contentResolver.openInputStream(uri)?.use { WireGuard.readLimited(it, WireGuard.MAX_FILE) } ?: return@launch
                 val fileId = "FILE_${System.currentTimeMillis().hashCode()}"
@@ -216,6 +263,7 @@ class ShadowMeshService @Inject constructor(
                 val fileName = runCatching { WireGuard.safeFilename(displayName ?: "file.bin") }.getOrElse { "file_${System.currentTimeMillis()}.bin" }
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
+                    if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
                     val start = i * CHUNK_SIZE
                     val chunkData = bytes.sliceArray(start until minOf(start + CHUNK_SIZE, bytes.size))
                     val payload = "$fileId|$fileName|$i|$totalChunks|CHK|${Base64.encodeToString(chunkData, Base64.NO_WRAP)}"
@@ -231,12 +279,15 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendSovereignVoice(file: File, secret: String, groupId: String?) {
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
         scope.launch {
+            if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
                 val bytes = file.inputStream().use { WireGuard.readLimited(it, WireGuard.MAX_FILE) }
                 val voiceId = "VOICE_${System.currentTimeMillis().hashCode()}"
                 val totalChunks = (bytes.size + CHUNK_SIZE - 1) / CHUNK_SIZE
                 for (i in 0 until totalChunks) {
+                    if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
                     val start = i * CHUNK_SIZE
                     val chunkData = bytes.sliceArray(start until minOf(start + CHUNK_SIZE, bytes.size))
                     val payload = "$voiceId|voice.m4a|$i|$totalChunks|V_CHK|${Base64.encodeToString(chunkData, Base64.NO_WRAP)}"
@@ -251,7 +302,9 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun sendVoiceStreamChunk(pcmChunk: ByteArray, secret: String, groupId: String?) {
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
         scope.launch {
+            if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
                 val payload = "VOICE_CHUNK|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
                 val encrypted = encrypt(payload, secret)
@@ -267,26 +320,16 @@ class ShadowMeshService @Inject constructor(
 
     fun decryptAndHandle(payload: String, source: MessageSource = MessageSource.LOCAL_MESH, senderIp: String? = null) {
         if (payload.toByteArray(Charsets.UTF_8).size !in 1..WireGuard.MAX_FRAME) return
-        val msgHash = hashPayload(payload)
-        synchronized(messageDeduplicator) {
-            if (messageDeduplicator.size >= 4096) messageDeduplicator.clear()
-            if (!messageDeduplicator.add(msgHash)) return
-        }
-
-        scope.launch {
-            // No forwarding of unauthenticated incoming packets across transports.
-        }
-        unwrapSteganography(payload)?.let { handlePQ(it, senderIp) }
+        if (isGhostModeActive) incomingQueue.trySend(Incoming(listOf(payload), senderIp))
     }
 
     private fun handlePQ(payload: String, senderIp: String? = null) {
-        scope.launch {
             try {
                 val raw = Base64.decode(payload, Base64.NO_WRAP)
                 var p = 0
                 val nLen = raw[p++].toInt() and 0xFF
                 val sId = String(raw.copyOfRange(p, p + nLen), Charsets.UTF_8); p += nLen
-                if (sId == myNodeId) return@launch
+                if (sId == myNodeId) return
 
                 val iv = raw.copyOfRange(p, p + 12); p += 12
                 fun read(): ByteArray {
@@ -309,11 +352,10 @@ class ShadowMeshService @Inject constructor(
                     if (s.length < 4) continue
                     if (decryptFinal(aesCT, iv, s, sId, sig, kyberCT)) {
                         if (senderIp != null) p2pEngine.get().updatePeerActivity(sId, senderIp)
-                        return@launch
+                        return
                     }
                 }
             } catch (ignored: Exception) { }
-        }
     }
 
     private fun decryptFinal(shuffledData: ByteArray, iv: ByteArray, secret: String, senderId: String, sig: ByteArray, kyberCT: ByteArray): Boolean {
@@ -366,6 +408,7 @@ class ShadowMeshService @Inject constructor(
                     val identity = msg.substringAfter(HEARTBEAT_PREFIX).split("|", limit = 3)
                     if (identity.size != 2 || identity[0] != senderId) continue
                     val candidate = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, Base64.decode(identity[1], Base64.NO_WRAP))
+                    if (WireGuard.nodeId(candidate.encoded) != senderId) continue
                     val verifier = DilithiumSigner().apply { init(false, candidate) }
                     if (!verifier.verifySignature(unshuffled, sig)) continue
                 }
@@ -446,6 +489,7 @@ class ShadowMeshService @Inject constructor(
             val pubKeyBytes = Base64.decode(pubKeyBase64, Base64.NO_WRAP)
             if (nodeId != senderId || peerPublicKeys.size >= 128 && !peerPublicKeys.containsKey(nodeId)) return
             val candidate = DilithiumPublicKeyParameters(DilithiumParameters.dilithium5, pubKeyBytes)
+            if (WireGuard.nodeId(candidate.encoded) != nodeId) return
             val prior = peerPublicKeys.putIfAbsent(nodeId, candidate)
             if (prior != null && !prior.encoded.contentEquals(candidate.encoded)) return
             if (prior == null && isGhostModeActive) broadcastMyIdentity()
@@ -453,8 +497,7 @@ class ShadowMeshService @Inject constructor(
         } catch (ignored: Exception) {}
     }
 
-    fun getIdentityPacket(): String? {
-        val s = globalKnowledge.activeSovereignSecret.value
+    fun getIdentityPacket(s: String = globalKnowledge.activeSovereignSecret.value): String? {
         if (s.length < 4) return null
         return if (myDilithiumPublicKey != null) {
             val enc = encrypt("$HEARTBEAT_PREFIX$myNodeId|${Base64.encodeToString(myDilithiumPublicKey!!.encoded, Base64.NO_WRAP)}", s)
@@ -463,7 +506,9 @@ class ShadowMeshService @Inject constructor(
     }
 
     fun broadcastMyIdentity() {
+        if (nearby.status.value.route != NearbyRoute.ORIGINAL) return
         scope.launch {
+            if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             getIdentityPacket()?.let { enc ->
                 iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId = null), enc)
                 p2pEngine.get().broadcastMessage(enc)

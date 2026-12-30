@@ -50,6 +50,7 @@ import com.chemscanner.omniscient.marrow.repository.GlobalKnowledgeRepository
 import com.chemscanner.omniscient.marrow.repository.SystemEvent
 import com.chemscanner.omniscient.marrow.repository.SovereignGroup
 import com.chemscanner.omniscient.marrow.services.*
+import com.chemscanner.omniscient.transport.NearbyRoute
 import dagger.hilt.android.AndroidEntryPoint
 import java.text.SimpleDateFormat
 import java.util.*
@@ -69,6 +70,7 @@ class SovereignMeshActivity : ComponentActivity() {
     @Inject lateinit var starlinkMesh: StarlinkMeshService
 
     override fun onStop() {
+        shadowMesh.nearby.stop()
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         super.onStop()
@@ -176,6 +178,25 @@ fun SovereignMeshScreen(
     val isStarlinkActive by starlinkMesh.isMeshActive.collectAsState()
     val gridActive by iotBridge.gridActive.collectAsState()
     val meshStatus by globalKnowledge.shadowMeshStatus.collectAsState()
+    val nearbyStatus by shadowMesh.nearby.status.collectAsState()
+    val originalRoute = nearbyStatus.route == NearbyRoute.ORIGINAL
+    var pendingRoute by remember { mutableStateOf(NearbyRoute.ORIGINAL) }
+    var sendingNearby by remember { mutableStateOf(false) }
+    val nearbyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        if (grants.isNotEmpty() && grants.values.all { it }) shadowMesh.nearby.start(pendingRoute)
+        else Toast.makeText(context, "Nearby permissions denied", Toast.LENGTH_SHORT).show()
+    }
+    fun selectRoute(route: NearbyRoute) {
+        if (route == NearbyRoute.ORIGINAL) { shadowMesh.nearby.stop(); return }
+        if (!meshStatus.isDarkRelayActive) shadowMesh.activateShadowMesh("NEARBY")
+        lifiService.toggleOpticalLink(false)
+        voiceEngine.stopShadowVoiceLink()
+        pendingRoute = route
+        val required = shadowMesh.nearby.permissions(route)
+        if (required.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) shadowMesh.nearby.start(route)
+        else nearbyPermission.launch(required)
+    }
+
     
     val sovereignGroups by globalKnowledge.sovereignGroups.collectAsState()
     val activeGroupId by globalKnowledge.activeGroupId.collectAsState()
@@ -354,7 +375,7 @@ fun SovereignMeshScreen(
                             Icon(Icons.Default.Waves, null, tint = if (meshStatus.isDarkRelayActive) Color.Green else Color.Red)
                         }
 
-                        IconButton(onClick = {
+                        IconButton(enabled = originalRoute, onClick = {
                             if (!shadowLinkActive) {
                                 if (sovereignSecret.length >= 4) {
                                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) voiceEngine.startShadowVoiceLink(sovereignSecret, activeGroupId)
@@ -369,7 +390,7 @@ fun SovereignMeshScreen(
                             Icon(Icons.Default.RecordVoiceOver, null, tint = if (shadowLinkActive) Color.Magenta else Color.Gray)
                         }
 
-                        IconButton(onClick = { lifiService.toggleOpticalLink(!isLiFiActive) }) {
+                        IconButton(enabled = originalRoute, onClick = { lifiService.toggleOpticalLink(!isLiFiActive) }) {
                             Icon(Icons.Default.Lightbulb, null, tint = if (isLiFiActive) Color.Yellow else Color.Gray)
                         }
                         
@@ -377,7 +398,7 @@ fun SovereignMeshScreen(
                             Icon(Icons.Default.SatelliteAlt, "Satellite network status", tint = if (isStarlinkActive) Color.Cyan else Color.Gray)
                         }
 
-                        IconButton(onClick = { iotBridge.toggleGrid() }) {
+                        IconButton(enabled = originalRoute, onClick = { iotBridge.toggleGrid() }) {
                             Icon(Icons.Default.Cloud, "Optional public MQTT broker", tint = if (gridActive) Color.Cyan else Color.Gray)
                         }
                         IconButton(onClick = {
@@ -393,6 +414,38 @@ fun SovereignMeshScreen(
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
                 )
                 
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(NearbyRoute.values().toList()) { route ->
+                        FilterChip(
+                            selected = nearbyStatus.route == route,
+                            onClick = { selectRoute(route) },
+                            label = { Text(when(route) {
+                                NearbyRoute.ORIGINAL -> "Original mesh"
+                                NearbyRoute.WIFI_DIRECT -> "Wi-Fi Direct"
+                                NearbyRoute.BLE -> "BLE"
+                            }) },
+                            enabled = !sendingNearby && !isRecording
+                        )
+                    }
+                }
+                if (!originalRoute) {
+                    Text(nearbyStatus.detail, color = if (nearbyStatus.ready) Color.Green else Color.Yellow,
+                        fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                    LazyRow(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(nearbyStatus.peers) { peer ->
+                            FilterChip(selected = nearbyStatus.selected == peer.id,
+                                onClick = { shadowMesh.nearby.select(peer.id) }, label = { Text(peer.label) },
+                                enabled = !sendingNearby)
+                        }
+                    }
+                    Text("Nearby text only • no broker fallback • receipt not verified",
+                        color = Color.Gray, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
+                }
+
                 if (licenseType == "TRIAL") {
                     Surface(
                         modifier = Modifier.fillMaxWidth().clickable { 
@@ -466,7 +519,7 @@ fun SovereignMeshScreen(
                     Spacer(Modifier.height(12.dp))
                     
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { fileLauncher.launch("*/*") }) { Icon(Icons.Default.AttachFile, null, tint = Color.Cyan) }
+                        IconButton(enabled = originalRoute, onClick = { fileLauncher.launch("*/*") }) { Icon(Icons.Default.AttachFile, null, tint = Color.Cyan) }
                         
                         SovereignTerminalInput(
                             value = messageText,
@@ -481,7 +534,9 @@ fun SovereignMeshScreen(
                         if (messageText.isBlank()) {
                             IconButton(
                                 onClick = { },
+                                enabled = originalRoute,
                                 modifier = Modifier.pointerInteropFilter {
+                                    if (!originalRoute) return@pointerInteropFilter false
                                     when (it.action) {
                                         MotionEvent.ACTION_DOWN -> {
                                             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -508,11 +563,21 @@ fun SovereignMeshScreen(
                             IconButton(
                                 onClick = {
                                     if (messageText.isNotBlank() && sovereignSecret.isNotBlank()) {
-                                        shadowMesh.sendSovereignMessage(messageText, sovereignSecret, isLiFiActive, false, activeGroupId)
-                                        messageText = ""
+                                        if (originalRoute) {
+                                            shadowMesh.sendSovereignMessage(messageText, sovereignSecret, isLiFiActive, false, activeGroupId)
+                                            messageText = ""
+                                        } else {
+                                            val attempted = messageText
+                                            sendingNearby = true
+                                            shadowMesh.sendNearbyText(attempted, sovereignSecret, activeGroupId, nearbyStatus.route) { ok ->
+                                                sendingNearby = false
+                                                if (ok && messageText == attempted) messageText = ""
+                                                Toast.makeText(context, if (ok) "Link write completed; receipt not verified" else "Nearby transfer failed; message retained", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
                                     }
                                 },
-                                enabled = sovereignSecret.length >= 4
+                                enabled = sovereignSecret.length >= 4 && !sendingNearby && (originalRoute || nearbyStatus.ready)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (sovereignSecret.length >= 4) Color.Cyan else Color.Gray)
                             }

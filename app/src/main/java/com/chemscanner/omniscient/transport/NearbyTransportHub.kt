@@ -1,0 +1,82 @@
+package com.chemscanner.omniscient.transport
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE }
+data class NearbyPeer(val id: String, val label: String)
+data class NearbyStatus(
+    val route: NearbyRoute = NearbyRoute.ORIGINAL,
+    val detail: String = "Original LAN mesh",
+    val peers: List<NearbyPeer> = emptyList(),
+    val selected: String? = null,
+    val ready: Boolean = false,
+    val busy: Boolean = false
+)
+interface NearbyAdapter {
+    fun start()
+    fun select(id: String)
+    suspend fun send(batch: ByteArray): Boolean
+    fun close()
+}
+
+/** Explicit selection; no manual addresses, no broker fallback on nearby routes. */
+class NearbyTransportHub(private val context: Context, private val incoming: (ByteArray) -> Unit) {
+    private val _status = MutableStateFlow(NearbyStatus())
+    val status = _status.asStateFlow()
+    @Volatile private var adapter: NearbyAdapter? = null
+    private var generation = 0L
+    private val sendLock = Mutex()
+    fun permissions(route: NearbyRoute): Array<String> = when(route) {
+        NearbyRoute.ORIGINAL -> emptyArray()
+        NearbyRoute.WIFI_DIRECT -> if(Build.VERSION.SDK_INT >= 33)
+            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        NearbyRoute.BLE -> if(Build.VERSION.SDK_INT >= 31)
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+            else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+    @Synchronized fun start(route: NearbyRoute) {
+        stop()
+        if(route == NearbyRoute.ORIGINAL) return
+        _status.value = NearbyStatus(route, "Starting")
+        if(permissions(route).any { ContextCompat.checkSelfPermission(context,it) != PackageManager.PERMISSION_GRANTED }) {
+            _status.value = NearbyStatus(route,"Permission missing"); return
+        }
+        val stamp = generation
+        val report: (NearbyStatus) -> Unit = { next -> synchronized(this) {
+            if(stamp == generation) _status.value = next.copy(route=route,busy=_status.value.busy)
+        } }
+        try {
+            adapter = when(route) {
+                NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report, incoming)
+                NearbyRoute.BLE -> BleMeshTransport(context, report, incoming)
+                else -> return
+            }
+            adapter?.start()
+        } catch(e: Exception) {
+            adapter?.close(); adapter = null
+            _status.value = NearbyStatus(route,"Unavailable: ${e.javaClass.simpleName}")
+        }
+    }
+    fun select(id: String) { adapter?.select(id) }
+    suspend fun send(route: NearbyRoute, batch: ByteArray): Boolean = sendLock.withLock {
+        val link = adapter ?: return@withLock false
+        if(_status.value.route != route || !_status.value.ready) return@withLock false
+        _status.value = _status.value.copy(busy=true)
+        try { link.send(batch) }
+        finally { if(adapter === link) _status.value = _status.value.copy(busy=false) }
+    }
+    @Synchronized fun stop() {
+        generation++
+        val old = adapter; adapter = null
+        _status.value = NearbyStatus()
+        runCatching { old?.close() }
+    }
+}
