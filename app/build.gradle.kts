@@ -13,8 +13,8 @@ android {
         applicationId = "com.sovergeinchat.vortexoriginal"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "R05-VORTEX-GOLD-ORIGINAL"
+        versionCode = 6
+        versionName = "R06-VORTEX-GOLD-ORIGINAL"
         val issuer = providers.gradleProperty("vortexLicensePublicKey").orElse("").get()
         require(issuer.matches(Regex("[A-Za-z0-9+/=]*"))) { "Invalid issuer public key encoding" }
         buildConfigField("String", "LICENSE_ISSUER_PUBLIC_KEY", "\"$issuer\"")
@@ -53,6 +53,10 @@ dependencies {
     implementation("com.jakewharton.timber:timber:5.0.1")
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
     implementation("com.google.firebase:firebase-database:21.0.0")
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
     testImplementation("junit:junit:4.13.2")
 }
 

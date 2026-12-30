@@ -5,161 +5,91 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import com.chemscanner.omniscient.marrow.repository.GlobalKnowledgeRepository
+import com.chemscanner.omniscient.security.TorchProbe
 import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/**
- * THE SOVEREIGN LIFI SERVICE v2.3 (MANUAL CONTROL ONLY).
- * AUTHORITY: ARCHITECT XILON.
- * MISSION: Photon-based communication - ONLY WHEN REQUESTED.
- * FIXED: Removed auto-activation logic that caused unwanted starts.
- */
+/** Original flashlight and ambient-light sensor, repaired as a bounded Manchester probe.
+ * Full encrypted optical chat uses the separate QR screen/camera transport. */
 @Singleton
 class LiFiService @Inject constructor(
-    @param:ApplicationContext private val context: Context,
-    private val globalKnowledge: GlobalKnowledgeRepository,
-    private val shadowMesh: Lazy<ShadowMeshService>
-) : SensorEventListener {
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var sensorManager: SensorManager? = null
-    private var lightSensor: Sensor? = null
-    private var cameraManager: CameraManager? = null
-    private var cameraId: String? = null
-
-    private val _isLinkActive = MutableStateFlow(false)
-    val isLinkActive = _isLinkActive.asStateFlow()
-
-    private var lastLux = 0f
-    private val bitBuffer = StringBuilder()
-    @Volatile private var isTransmitting = false
-    private var transmission: Job? = null
-    
-    private var lastBitSampleTime = 0L
-    private val BIT_INTERVAL_MS = 60L 
-    
-    private val START_MARKER = "L1_START|"
-    private val END_MARKER = "|L1_END"
-
-    init {
-        sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        lightSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LIGHT)
-        cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        
-        try {
-            cameraId = cameraManager?.cameraIdList?.firstOrNull { id ->
-                val chars = cameraManager?.getCameraCharacteristics(id)
-                chars?.get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+    @ApplicationContext private val context:Context,
+    private val globalKnowledge:GlobalKnowledgeRepository,
+    private val shadowMesh:Lazy<ShadowMeshService>
+):SensorEventListener{
+    private val scope=CoroutineScope(SupervisorJob()+Dispatchers.Default)
+    private val sensorManager=context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val sensor=sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)
+    private val camera=context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val cameraId=runCatching{camera.cameraIdList.firstOrNull{
+        camera.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE)==true
+    }}.getOrNull()
+    private val _isLinkActive=MutableStateFlow(false)
+    val isLinkActive=_isLinkActive.asStateFlow()
+    @Volatile private var lux=Float.NaN
+    @Volatile private var transmitting=false
+    private var transmission:Job?=null
+    private var receive:Job?=null
+    private val chipMs=120L
+    @Synchronized fun toggleOpticalLink(active:Boolean){
+        if(!active){
+            _isLinkActive.value=false;transmission?.cancel();receive?.cancel()
+            sensorManager.unregisterListener(this);runCatching{flash(false)};return
+        }
+        if(_isLinkActive.value)return
+        if(sensor==null||!sensorManager.registerListener(this,sensor,SensorManager.SENSOR_DELAY_FASTEST)){
+            globalKnowledge.logEvent("LIFI","Ambient light sensor unavailable",2);return
+        }
+        lux=Float.NaN;_isLinkActive.value=true
+        receive=scope.launch{
+            var low=Float.NaN
+            while(isActive&&_isLinkActive.value){
+                val v=lux
+                if(!transmitting&&v.isFinite()){
+                    if(low.isNaN())low=v
+                    val rise=v-low
+                    if(rise>maxOf(4f,low*.15f)){
+                        val threshold=low+rise*.45f
+                        val chips=BooleanArray(TorchProbe.CHIPS)
+                        // First bright edge is Manchester preamble bit 1; sample chip centers.
+                        delay(chipMs/2)
+                        for(i in chips.indices){chips[i]=lux>threshold;if(i<chips.lastIndex)delay(chipMs)}
+                        val decoded=TorchProbe.decode(chips)
+                        if(decoded>=0&&!transmitting&&_isLinkActive.value)
+                            globalKnowledge.logEvent("LIFI","Torch probe received: $decoded (CRC OK; not authenticated)",4)
+                        low=Float.NaN
+                    }else low=low*.95f+v*.05f
+                }else low=Float.NaN
+                delay(10)
             }
-        } catch (e: Exception) { 
-            Timber.e(e, "LiFi Hardware Initialization Missing") 
         }
+        globalKnowledge.logEvent("LIFI","Torch probe receiver enabled; QR is the encrypted optical route",4)
     }
-
-    @Synchronized fun toggleOpticalLink(active: Boolean) {
-        _isLinkActive.value = active && lightSensor != null
-        if (active && !_isLinkActive.value) return
-        if (active) {
-            // Doar aici activăm ascultarea senzorului
-            sensorManager?.registerListener(this, lightSensor, SensorManager.SENSOR_DELAY_FASTEST)
-            globalKnowledge.logEvent("LIFI", "Link optic ACTIVAT manual. Senzor activ.", 5)
-        } else {
-            // Oprim tot
-            transmission?.cancel()
-            sensorManager?.unregisterListener(this)
-            setFlash(false)
-            globalKnowledge.logEvent("LIFI", "Link optic DEZACTIVAT. Senzor oprit.", 2)
-        }
-    }
-
-    @Synchronized fun transmitData(payload: String) {
-        // Dacă linkul nu este activ manual, NU trimitem nimic fotonic
-        if (cameraId == null || isTransmitting || !_isLinkActive.value) return
-        
-        if (payload.toByteArray(Charsets.UTF_8).size > 16) {
-            globalKnowledge.logEvent("LIFI", "Original torch frame too large; full PQ optical protocol not validated.", 2)
-            return
-        }
-        isTransmitting = true
-        transmission = scope.launch {
-            try {
-                // Sync Handshake (Scurt)
-                repeat(2) { setFlash(true); delay(100); setFlash(false); delay(100) }
-                delay(200) 
-                
-                val fullPayload = "$START_MARKER$payload$END_MARKER"
-                fullPayload.forEach { char ->
-                    val binary = Integer.toBinaryString(char.code).padStart(8, '0')
-                    binary.forEach { bit ->
-                        ensureActive()
-                        if (!_isLinkActive.value) return@launch
-                        setFlash(bit == '1')
-                        delay(BIT_INTERVAL_MS)
-                    }
+    @Synchronized fun transmitData(payload:String){
+        if(payload!="VG"||!_isLinkActive.value||cameraId==null||transmitting)return
+        transmitting=true
+        val code=java.security.SecureRandom().nextInt(65536)
+        transmission=scope.launch {
+            try{
+                withTimeout(10000){
+                    flash(false);delay(300)
+                    for(chip in TorchProbe.encode(code)){ensureActive();if(!_isLinkActive.value)return@withTimeout;flash(chip);delay(chipMs)}
                 }
-                globalKnowledge.logEvent("LIFI", "Date transmise optic.", 4)
-            } catch (e: Exception) { 
-                Timber.e(e, "LiFi Transmission Fault")
-            } 
-            finally { 
-                isTransmitting = false
-                setFlash(false)
-            }
+                if(_isLinkActive.value)globalKnowledge.logEvent("LIFI","Torch probe emitted: $code; receipt unknown",4)
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){globalKnowledge.logEvent("LIFI","Torch unavailable: ${e.javaClass.simpleName}",2)}
+            finally{runCatching{flash(false)};transmitting=false}
         }
     }
-
-    private fun setFlash(on: Boolean) {
-        try { cameraId?.let { cameraManager?.setTorchMode(it, on) } } catch (e: Exception) {}
-    }
-
-    override fun onSensorChanged(event: SensorEvent?) {
-        // Dacă link-ul nu este activ, ignorăm orice schimbare de lumină
-        if (!_isLinkActive.value || event == null) return
-        
-        val currentLux = event.values[0]
-        val now = System.currentTimeMillis()
-        val delta = currentLux - lastLux
-        lastLux = currentLux
-
-        if (now - lastBitSampleTime < BIT_INTERVAL_MS - 10) return 
-        lastBitSampleTime = now
-
-        // Citire biți
-        if (delta > 20f) bitBuffer.append("1") 
-        else if (delta < -20f) bitBuffer.append("0")
-
-        if (bitBuffer.length >= 8) {
-            try {
-                val char = Integer.parseInt(bitBuffer.toString(), 2).toChar()
-                handleIncomingChar(char)
-            } catch (e: Exception) { }
-            bitBuffer.clear()
-        }
-    }
-
-    private var incomingMessageBuffer = StringBuilder()
-    private fun handleIncomingChar(char: Char) {
-        incomingMessageBuffer.append(char)
-        val current = incomingMessageBuffer.toString()
-        
-        if (current.contains(START_MARKER) && current.contains(END_MARKER)) {
-            val extracted = current.substringAfter(START_MARKER).substringBefore(END_MARKER)
-            scope.launch {
-                shadowMesh.get().decryptAndHandle(extracted)
-                incomingMessageBuffer.setLength(0)
-            }
-        }
-        
-        if (incomingMessageBuffer.length > 2000) incomingMessageBuffer.setLength(0)
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    private fun flash(on:Boolean){cameraId?.let{camera.setTorchMode(it,on)}}
+    override fun onSensorChanged(event:SensorEvent?){if(event!=null)lux=event.values[0]}
+    override fun onAccuracyChanged(sensor:Sensor?,accuracy:Int){}
 }

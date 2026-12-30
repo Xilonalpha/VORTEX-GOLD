@@ -39,6 +39,11 @@ class SovereignVoiceEngine @Inject constructor(
     private val bufferSize = AudioRecord.getMinBufferSize(sampleRate, channelIn, encoding)
 
     private var audioRecord: AudioRecord? = null
+    @Volatile private var selectedRoom: String? = null
+    @Volatile private var selectedSecret: String? = null
+    private var voiceJob: Job? = null
+    fun acceptsRoom(room:String,secret:String):Boolean =
+        _isShadowLinkActive.value && (selectedRoom ?: "GLOBAL")==room && selectedSecret==secret
     private val _isShadowLinkActive = MutableStateFlow(false)
     val isShadowLinkActive: StateFlow<Boolean> = _isShadowLinkActive
 
@@ -49,16 +54,18 @@ class SovereignVoiceEngine @Inject constructor(
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun startShadowVoiceLink(secret: String, groupId: String? = null) {
-        if (_isShadowLinkActive.value) return
+        if (_isShadowLinkActive.value || groupId!=null && !groupId.startsWith("GRP_")) return
         
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             globalKnowledge.logEvent("VOICE_ROOM", "Permission Denied: RECORD_AUDIO", 1)
             return
         }
 
+        selectedRoom=groupId
+        selectedSecret=secret
         _isShadowLinkActive.value = true
 
-        scope.launch {
+        voiceJob=scope.launch {
             try {
                 audioRecord = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -97,7 +104,9 @@ class SovereignVoiceEngine @Inject constructor(
     }
 
     fun receiveVoiceStreamChunk(senderId: String, pcmData: ByteArray) {
+        if(!_isShadowLinkActive.value||pcmData.size !in 2..8192||pcmData.size%2!=0||activeAudioTracks.size>=8&&!activeAudioTracks.containsKey(senderId))return
         scope.launch {
+            if(!_isShadowLinkActive.value)return@launch
             try {
                 val track = activeAudioTracks.getOrPut(senderId) {
                     AudioTrack.Builder()
@@ -123,6 +132,7 @@ class SovereignVoiceEngine @Inject constructor(
 
     fun stopShadowVoiceLink() {
         _isShadowLinkActive.value = false
+        selectedRoom=null; selectedSecret=null; voiceJob?.cancel();voiceJob=null
         try {
             audioRecord?.stop()
         } catch (e: Exception) {

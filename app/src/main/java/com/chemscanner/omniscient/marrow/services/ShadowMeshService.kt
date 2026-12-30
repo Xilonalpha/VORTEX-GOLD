@@ -210,6 +210,8 @@ class ShadowMeshService @Inject constructor(
     fun deactivateShadowMesh() {
         isGhostModeActive = false
         nearby.stop()
+        voiceEngine.get().stopShadowVoiceLink()
+        lifiService.get().toggleOpticalLink(false)
         while (true) { val item=incomingQueue.tryReceive().getOrNull() ?: break; item.receipt?.complete(null) }
         synchronized(receiptCache){receiptCache.clear()}
         transferReceiver.clear()
@@ -402,7 +404,7 @@ class ShadowMeshService @Inject constructor(
         scope.launch {
             if (nearby.status.value.route != NearbyRoute.ORIGINAL) return@launch
             try {
-                val payload = "VOICE_CHUNK|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
+                val payload = "V6_VOICE|${groupId ?: "GLOBAL"}|${Base64.encodeToString(pcmChunk, Base64.NO_WRAP)}"
                 val encrypted = encrypt(payload, secret)
                 if (encrypted != "ERROR_ENCRYPTING") {
                     iotBridge.get().publishSignal(iotBridge.get().getGroupTopic(groupId), encrypted)
@@ -533,7 +535,12 @@ class ShadowMeshService @Inject constructor(
                     }
                     msg.startsWith("RAW_CHUNK:") -> handleFileChunk(msg.substringAfter("RAW_CHUNK:"), senderId)
                     msg.startsWith("VOICE_FRAG:") -> handleVoiceChunk(msg.substringAfter("VOICE_FRAG:"), senderId)
-                    msg.startsWith("VOICE_CHUNK|") -> handleVoiceLive(msg.substringAfter("VOICE_CHUNK|"), senderId)
+                    msg.startsWith("V6_VOICE|") -> {
+                        val parts=msg.split("|",limit=3)
+                        if(parts.size!=3||!allowedTarget(parts[1],secret)||!voiceEngine.get().acceptsRoom(parts[1],secret))return false
+                        handleVoiceLive(parts[2],senderId)
+                    }
+                    msg.startsWith("VOICE_CHUNK|") -> return false // historical unscoped live PCM must not auto-play
                     else -> {
                         globalKnowledge.logEvent("DECRYPTOR", msg, 5, "GLOBAL", senderId)
                         sendIncomingNotification(senderId, msg)

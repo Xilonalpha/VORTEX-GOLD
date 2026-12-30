@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE }
+enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL }
 data class NearbyPeer(val id: String, val label: String)
 data class NearbyStatus(
     val route: NearbyRoute = NearbyRoute.ORIGINAL,
@@ -31,11 +31,18 @@ interface NearbyAdapter {
 class NearbyTransportHub(private val context: Context, private val incoming: suspend (ByteArray) -> ByteArray?) {
     private val _status = MutableStateFlow(NearbyStatus())
     val status = _status.asStateFlow()
+    private val _optical = MutableStateFlow(OpticalUi())
+    val optical = _optical.asStateFlow()
+    fun opticalScan(){(adapter as? OpticalTransport)?.scan()}
+    fun opticalIdle(){(adapter as? OpticalTransport)?.idle()}
+    fun opticalAccept(text:String){(adapter as? OpticalTransport)?.accept(text)}
     @Volatile private var adapter: NearbyAdapter? = null
     @Volatile private var generation = 0L
     private val sendLock = Mutex()
     fun permissions(route: NearbyRoute): Array<String> = when(route) {
         NearbyRoute.ORIGINAL -> emptyArray()
+        NearbyRoute.ACOUSTIC -> arrayOf(Manifest.permission.RECORD_AUDIO)
+        NearbyRoute.OPTICAL -> arrayOf(Manifest.permission.CAMERA)
         NearbyRoute.WIFI_DIRECT -> if(Build.VERSION.SDK_INT >= 33)
             arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         NearbyRoute.BLE -> if(Build.VERSION.SDK_INT >= 31)
@@ -57,6 +64,8 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
             adapter = when(route) {
                 NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.BLE -> BleMeshTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
+                NearbyRoute.ACOUSTIC -> AcousticTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
+                NearbyRoute.OPTICAL -> OpticalTransport(_optical,report){batch -> if(stamp==generation) incoming(batch) else null}
                 else -> return
             }
             adapter?.start()

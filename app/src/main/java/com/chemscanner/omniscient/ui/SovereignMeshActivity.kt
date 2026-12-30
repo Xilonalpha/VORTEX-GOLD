@@ -186,6 +186,7 @@ fun SovereignMeshScreen(
     val meshStatus by globalKnowledge.shadowMeshStatus.collectAsState()
     val nearbyStatus by shadowMesh.nearby.status.collectAsState()
     val originalRoute = nearbyStatus.route == NearbyRoute.ORIGINAL
+    val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC
     var pendingRoute by remember { mutableStateOf(NearbyRoute.ORIGINAL) }
     var sendingNearby by remember { mutableStateOf(false) }
     val nearbyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
@@ -405,7 +406,7 @@ fun SovereignMeshScreen(
                         }
 
                         IconButton(enabled = originalRoute, onClick = { lifiService.toggleOpticalLink(!isLiFiActive) }) {
-                            Icon(Icons.Default.Lightbulb, null, tint = if (isLiFiActive) Color.Yellow else Color.Gray)
+                            Icon(Icons.Default.Lightbulb, "Torch probe receiver (not PQ chat)", tint = if (isLiFiActive) Color.Yellow else Color.Gray)
                         }
                         
                         IconButton(onClick = { Toast.makeText(context, if (isStarlinkActive) "Satellite network available; delivery not verified" else "No Android satellite network", Toast.LENGTH_SHORT).show() }) {
@@ -440,10 +441,15 @@ fun SovereignMeshScreen(
                                 NearbyRoute.ORIGINAL -> "Original mesh"
                                 NearbyRoute.WIFI_DIRECT -> "Wi-Fi Direct"
                                 NearbyRoute.BLE -> "BLE"
+                                NearbyRoute.ACOUSTIC -> "Acoustic"
+                                NearbyRoute.OPTICAL -> "QR optical"
                             }) },
                             enabled = !sendingNearby && !isRecording
                         )
                     }
+                }
+                if (originalRoute && isLiFiActive) {
+                    OutlinedButton(onClick={lifiService.transmitData("VG")}) { Text("Send short torch probe") }
                 }
                 if (!originalRoute) {
                     Text(nearbyStatus.detail, color = if (nearbyStatus.ready) Color.Green else Color.Yellow,
@@ -456,7 +462,8 @@ fun SovereignMeshScreen(
                                 enabled = !sendingNearby)
                         }
                     }
-                    Text("Nearby R05 text / file / voice note • authenticated group receipt • no broker fallback",
+                    if (nearbyStatus.route == NearbyRoute.OPTICAL) OpticalPanel(shadowMesh.nearby)
+                    Text(if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
                         color = Color.Gray, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 }
 
@@ -533,7 +540,7 @@ fun SovereignMeshScreen(
                     Spacer(Modifier.height(12.dp))
                     
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(enabled = !sendingNearby && (originalRoute || nearbyStatus.ready), onClick = {
+                        IconButton(enabled = !sendingNearby && !physicalRoute && (originalRoute || nearbyStatus.ready), onClick = {
                             pickerRoute=nearbyStatus.route
                             if(!originalRoute)(context as? SovereignMeshActivity)?.beginNearbyPicker()
                             fileLauncher.launch("*/*")
@@ -552,9 +559,9 @@ fun SovereignMeshScreen(
                         if (messageText.isBlank()) {
                             IconButton(
                                 onClick = { },
-                                enabled = !sendingNearby && (originalRoute || nearbyStatus.ready),
+                                enabled = !sendingNearby && !physicalRoute && (originalRoute || nearbyStatus.ready),
                                 modifier = Modifier.pointerInteropFilter {
-                                    if (sendingNearby || (!originalRoute && !nearbyStatus.ready && !isRecording)) return@pointerInteropFilter false
+                                    if (physicalRoute || sendingNearby || (!originalRoute && !nearbyStatus.ready && !isRecording)) return@pointerInteropFilter false
                                     when (it.action) {
                                         MotionEvent.ACTION_DOWN -> {
                                             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -589,7 +596,7 @@ fun SovereignMeshScreen(
                                 onClick = {
                                     if (messageText.isNotBlank() && sovereignSecret.isNotBlank()) {
                                         if (originalRoute) {
-                                            shadowMesh.sendSovereignMessage(messageText, sovereignSecret, isLiFiActive, false, activeGroupId)
+                                            shadowMesh.sendSovereignMessage(messageText, sovereignSecret, false, false, activeGroupId)
                                             messageText = ""
                                         } else {
                                             val attempted = messageText
