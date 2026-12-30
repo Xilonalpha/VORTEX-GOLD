@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import com.chemscanner.omniscient.marrow.repository.GlobalKnowledgeRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -43,15 +44,11 @@ class TorManager @Inject constructor(
                 val status = intent.getStringExtra(EXTRA_STATUS)
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
                 
-                globalKnowledge.updateNeuralLoad(progress / 100f)
-                
-                if (progress == 100 || status == "ON") {
-                    if (!_isTorReady.value) {
-                        _isTorReady.value = true
-                        globalKnowledge.logEvent("TOR_CORE", "Onion Network Online. Ready for Shadow Mesh.", 5)
-                        Timber.i("Tor is ready and active")
-                    }
-                }
+                // External status broadcasts are not authenticated. Do not treat them as
+                // proof that an application socket is actually using a Tor circuit.
+                globalKnowledge.logEvent("TOR_CORE", "External Tor status received (unverified): " +
+                    if (status == "ON" || progress == 100) "reported ready" else "not ready", 2)
+
             }
         }
     }
@@ -65,7 +62,7 @@ class TorManager @Inject constructor(
                 
                 // Inregistram receiver-ul pentru a monitoriza statusul
                 val filter = IntentFilter(ACTION_STATUS)
-                context.registerReceiver(torStatusReceiver, filter)
+                ContextCompat.registerReceiver(context, torStatusReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
 
                 // Pornim serviciul Tor prin Intent (specific pentru info.guardianproject:tor-android)
                 // Nota: In mod normal, Orbot sau un serviciu local proceseaza acest Intent
