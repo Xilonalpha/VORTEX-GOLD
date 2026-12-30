@@ -1,5 +1,6 @@
 package com.chemscanner.omniscient.transport
 import android.content.Context
+import android.os.Build
 import com.chemscanner.omniscient.security.NearbyReceipt
 import kotlinx.coroutines.*
 
@@ -13,14 +14,17 @@ class OmniLocalTransport(private val context:Context,private val wifiAllowed:Boo
     @Volatile private var ble:NearbyAdapter?=null
     @Volatile private var ws=NearbyStatus(NearbyRoute.WIFI_DIRECT,"not started")
     @Volatile private var bs=NearbyStatus(NearbyRoute.BLE,"not started")
+    @Volatile private var aware:NearbyAdapter?=null
+    @Volatile private var aws=NearbyStatus(NearbyRoute.WIFI_AWARE,"not started")
+    private var lastAware:String?=null
     private var lastBle:String?=null
     private var lastWifi:String?=null
     @Volatile private var preferBle=false
     private fun state(extra:String=""){
         if(closed)return
-        val options=OmniRoutePlan.candidates(wifi!=null,ws.ready,ble!=null,bs.peers.isNotEmpty(),preferBle)
+        val options=OmniRoutePlan.candidates(wifi!=null,ws.ready,ble!=null,bs.peers.isNotEmpty(),preferBle,aware!=null,aws.peers.isNotEmpty())
         report(NearbyStatus(NearbyRoute.AUTO_LOCAL,
-            "Auto local • Wi-Fi: "+ws.detail+" • BLE: "+bs.detail+
+            "Auto local • Wi-Fi: "+ws.detail+" • BLE: "+bs.detail+" • Aware: "+aws.detail+
                 (if(extra.isEmpty())"" else " • "+extra),ready=options.isNotEmpty()))
     }
     override fun start(){
@@ -31,6 +35,12 @@ class OmniLocalTransport(private val context:Context,private val wifiAllowed:Boo
                 wifi?.start()
             }catch(e:Exception){wifi?.close();wifi=null;ws=NearbyStatus(NearbyRoute.WIFI_DIRECT,"unavailable: "+e.javaClass.simpleName)}
         }else ws=NearbyStatus(NearbyRoute.WIFI_DIRECT,"permission not granted")
+        if(wifiAllowed&&Build.VERSION.SDK_INT>=29){
+            try{
+                aware=WifiAwareTransport(context,room,{aws=it;state()},incoming)
+                aware?.start()
+            }catch(e:Exception){aware?.close();aware=null;aws=NearbyStatus(NearbyRoute.WIFI_AWARE,"unavailable: "+e.javaClass.simpleName)}
+        }else aws=NearbyStatus(NearbyRoute.WIFI_AWARE,"requires Android 10+ and Wi-Fi permission")
         if(bleAllowed){
             try{
                 ble=BleMeshTransport(context,{bs=it;state()},incoming)
@@ -51,11 +61,15 @@ class OmniLocalTransport(private val context:Context,private val wifiAllowed:Boo
     override suspend fun send(batch:ByteArray):ByteArray? {
         val session=room()
         if(closed||session.second.length<16)return null
-        val options=OmniRoutePlan.candidates(wifi!=null,ws.ready,ble!=null,bs.peers.isNotEmpty(),preferBle)
+        val options=OmniRoutePlan.candidates(wifi!=null,ws.ready,ble!=null,bs.peers.isNotEmpty(),preferBle,aware!=null,aws.peers.isNotEmpty())
         for(option in options){
             if(closed||room()!=session)return null
             val adapter=when(option){
                 OmniRoutePlan.Link.WIFI_DIRECT -> wifi
+                OmniRoutePlan.Link.WIFI_AWARE -> {
+                    val id=OmniRoutePlan.nextPeer(aws.peers.map{it.id},lastAware)
+                    if(id==null)null else {lastAware=id;withContext(Dispatchers.Main.immediate){aware?.select(id)};aware}
+                }
                 OmniRoutePlan.Link.BLE -> {
                     val id=OmniRoutePlan.nextPeer(bs.peers.map{it.id},lastBle)
                     if(id==null)null else {lastBle=id;withContext(Dispatchers.Main.immediate){ble?.select(id)};ble}
@@ -75,6 +89,6 @@ class OmniLocalTransport(private val context:Context,private val wifiAllowed:Boo
         return null
     }
     override fun select(id:String){}
-    override fun close(){closed=true;scope.cancel();wifi?.close();ble?.close()}
-    override suspend fun awaitClosed(){wifi?.awaitClosed();ble?.awaitClosed()}
+    override fun close(){closed=true;scope.cancel();wifi?.close();ble?.close();aware?.close()}
+    override suspend fun awaitClosed(){wifi?.awaitClosed();ble?.awaitClosed();aware?.awaitClosed()}
 }

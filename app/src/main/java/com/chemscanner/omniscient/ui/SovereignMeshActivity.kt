@@ -83,13 +83,25 @@ class SovereignMeshActivity : ComponentActivity() {
     @Inject lateinit var torManager: TorManager
 
     private var pickingNearbyFile=false
+    private var restoreLocalRoute:NearbyRoute?=null
     private val pickerHandler=android.os.Handler(android.os.Looper.getMainLooper())
     private val pickerTimeout=Runnable{if(pickingNearbyFile){pickingNearbyFile=false;shadowMesh.nearby.stop()}}
     fun beginNearbyPicker(){pickingNearbyFile=true;pickerHandler.removeCallbacks(pickerTimeout);pickerHandler.postDelayed(pickerTimeout,120000)}
     fun finishNearbyPicker(){pickingNearbyFile=false;pickerHandler.removeCallbacks(pickerTimeout)}
     override fun onDestroy(){finishNearbyPicker();shadowMesh.nearby.stop();shadowMesh.resumeLocalDiscovery();super.onDestroy()}
+    override fun onStart(){
+        super.onStart()
+        restoreLocalRoute?.let{ route ->
+            restoreLocalRoute=null
+            if(globalKnowledge.shadowMeshStatus.value.isDarkRelayActive){shadowMesh.pauseLocalDiscovery();shadowMesh.nearby.start(route)}
+        }
+    }
     override fun onStop() {
-        if(!pickingNearbyFile && shadowMesh.nearby.status.value.route !in listOf(NearbyRoute.SATELLITE,NearbyRoute.INTERNET_TEST))shadowMesh.nearby.stop()
+        if(!pickingNearbyFile && shadowMesh.nearby.status.value.route !in listOf(NearbyRoute.SATELLITE,NearbyRoute.INTERNET_TEST)){
+            val route=shadowMesh.nearby.status.value.route
+            restoreLocalRoute=route.takeIf{it==NearbyRoute.AUTO_LOCAL||it==NearbyRoute.WIFI_AWARE}
+            shadowMesh.nearby.stop()
+        }
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         directCalls.hangup()
@@ -223,7 +235,7 @@ fun SovereignMeshScreen(
         else Toast.makeText(context,"Bluetooth remains off",Toast.LENGTH_SHORT).show()
     }
     val wifiSettings=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
-        if(pendingRoute==NearbyRoute.WIFI_DIRECT)shadowMesh.nearby.start(NearbyRoute.WIFI_DIRECT)
+        if(pendingRoute==NearbyRoute.WIFI_DIRECT||pendingRoute==NearbyRoute.WIFI_AWARE)shadowMesh.nearby.start(pendingRoute)
     }
     fun beginRoute(route:NearbyRoute){
         if(route==NearbyRoute.BLE){
@@ -234,7 +246,7 @@ fun SovereignMeshScreen(
                 return
             }
         }
-        if(route==NearbyRoute.WIFI_DIRECT){
+        if(route==NearbyRoute.WIFI_DIRECT||route==NearbyRoute.WIFI_AWARE){
             val wifi=context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
             if(wifi?.isWifiEnabled==false){
                 runCatching{wifiSettings.launch(Intent(Settings.ACTION_WIFI_SETTINGS))}
@@ -243,8 +255,8 @@ fun SovereignMeshScreen(
             val location=context.getSystemService(android.location.LocationManager::class.java)
             val enabled=if(Build.VERSION.SDK_INT>=28)location?.isLocationEnabled==true else
                 runCatching{Settings.Secure.getInt(context.contentResolver,Settings.Secure.LOCATION_MODE)!=Settings.Secure.LOCATION_MODE_OFF}.getOrDefault(false)
-            if(!enabled){
-                Toast.makeText(context,"Android Wi-Fi Direct discovery requires Location enabled",Toast.LENGTH_LONG).show()
+            if(!enabled&&(route==NearbyRoute.WIFI_DIRECT||Build.VERSION.SDK_INT<33)){
+                Toast.makeText(context,"Android Wi-Fi discovery requires Location enabled",Toast.LENGTH_LONG).show()
                 runCatching{wifiSettings.launch(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))}
                 return
             }
@@ -259,9 +271,9 @@ fun SovereignMeshScreen(
     fun selectRoute(route: NearbyRoute) {
         if (route == NearbyRoute.ORIGINAL) { shadowMesh.nearby.stop();shadowMesh.resumeLocalDiscovery(); return }
         if(route==NearbyRoute.SATELLITE||route==NearbyRoute.INTERNET_TEST){allowCharged=false;consentRoute=route;return}
-        if(route!=NearbyRoute.AUTO_LOCAL&&route!=NearbyRoute.SATELLITE_MULTICAST)shadowMesh.resumeLocalDiscovery()
+        if(route!=NearbyRoute.AUTO_LOCAL&&route!=NearbyRoute.SATELLITE_MULTICAST&&route!=NearbyRoute.WIFI_AWARE)shadowMesh.resumeLocalDiscovery()
         if (!meshStatus.isDarkRelayActive) shadowMesh.activateShadowMesh("NEARBY")
-        if(route==NearbyRoute.AUTO_LOCAL||route==NearbyRoute.SATELLITE_MULTICAST)shadowMesh.pauseLocalDiscovery()
+        if(route==NearbyRoute.AUTO_LOCAL||route==NearbyRoute.SATELLITE_MULTICAST||route==NearbyRoute.WIFI_AWARE)shadowMesh.pauseLocalDiscovery()
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         pendingRoute = route
@@ -525,6 +537,7 @@ fun SovereignMeshScreen(
                     NearbyRoute.AUTO_LOCAL -> "OMNILINK • Automatic local"
                     NearbyRoute.ORIGINAL -> "Original mesh"
                     NearbyRoute.WIFI_DIRECT -> "Wi-Fi Direct"
+                    NearbyRoute.WIFI_AWARE -> "Wi-Fi Aware (Android 10+)"
                     NearbyRoute.BLE -> "Bluetooth BLE"
                     NearbyRoute.ACOUSTIC -> "Acoustic"
                     NearbyRoute.OPTICAL -> "QR optical"

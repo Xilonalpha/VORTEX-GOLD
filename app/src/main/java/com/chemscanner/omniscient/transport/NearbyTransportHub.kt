@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE, INTERNET_TEST, SATELLITE_MULTICAST, AUTO_LOCAL }
+enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE, INTERNET_TEST, SATELLITE_MULTICAST, AUTO_LOCAL, WIFI_AWARE }
 data class NearbyPeer(val id: String, val label: String)
 data class NearbyStatus(
     val route: NearbyRoute = NearbyRoute.ORIGINAL,
@@ -51,7 +51,7 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
         NearbyRoute.AUTO_LOCAL -> (permissions(NearbyRoute.WIFI_DIRECT)+permissions(NearbyRoute.BLE)).distinct().toTypedArray()
         NearbyRoute.ACOUSTIC -> arrayOf(Manifest.permission.RECORD_AUDIO)
         NearbyRoute.OPTICAL -> arrayOf(Manifest.permission.CAMERA)
-        NearbyRoute.WIFI_DIRECT -> if(Build.VERSION.SDK_INT >= 33)
+        NearbyRoute.WIFI_DIRECT, NearbyRoute.WIFI_AWARE -> if(Build.VERSION.SDK_INT >= 33)
             arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         NearbyRoute.BLE -> if(Build.VERSION.SDK_INT >= 31)
             arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
@@ -67,6 +67,9 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
         if(route!=NearbyRoute.AUTO_LOCAL && permissions(route).any { ContextCompat.checkSelfPermission(context,it) != PackageManager.PERMISSION_GRANTED }) {
             _status.value = NearbyStatus(route,"Permission missing"); return
         }
+        if(route==NearbyRoute.WIFI_AWARE && Build.VERSION.SDK_INT<29){
+            _status.value=NearbyStatus(route,"Native Aware data path requires Android 10+");return
+        }
         val stamp = generation
         val report: (NearbyStatus) -> Unit = { next -> synchronized(this) {
             if(stamp == generation) _status.value = next.copy(route=route,busy=_status.value.busy)
@@ -80,6 +83,9 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
                     permissions(NearbyRoute.WIFI_DIRECT).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED},
                     permissions(NearbyRoute.BLE).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED},
                     room,report){batch -> if(stamp==generation) incoming(batch) else null}
+                NearbyRoute.WIFI_AWARE -> if(Build.VERSION.SDK_INT>=29)
+                    WifiAwareTransport(context,room,report){batch -> if(stamp==generation) incoming(batch) else null}
+                    else return@launch
                 NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.BLE -> BleMeshTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.ACOUSTIC -> AcousticTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
