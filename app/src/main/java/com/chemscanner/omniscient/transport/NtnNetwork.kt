@@ -14,7 +14,7 @@ object NtnNetwork {
                          val notRoaming:Boolean, val upKbps:Int)
     fun manager(context:Context)=context.getSystemService(ConnectivityManager::class.java)
     fun constraintKnown()=Build.VERSION.SDK_INT>=36 ||
-        (Build.VERSION.SDK_INT>=34 && runCatching{SdkExtensions.getExtensionVersion(34)>=16}.getOrDefault(false))
+        (Build.VERSION.SDK_INT>=34 && runCatching{SdkExtensions.getExtensionVersion(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)>=16}.getOrDefault(false))
     fun classify(network:Network,c:NC):Candidate {
         val known=constraintKnown()
         val kind=NtnPolicy.classify(c.hasCapability(NC.NET_CAPABILITY_INTERNET) && c.hasCapability(NC.NET_CAPABILITY_NOT_VPN) && !c.hasCapability(NC.NET_CAPABILITY_CAPTIVE_PORTAL),
