@@ -224,6 +224,8 @@ fun SovereignMeshScreen(
     val ntnQueued by shadowMesh.ntnQueued.collectAsState()
     val omniRoute=nearbyStatus.route==NearbyRoute.AUTO_LOCAL
     val relayQueued by shadowMesh.relayQueued.collectAsState()
+    val relayContacts by shadowMesh.relayContacts.collectAsState()
+    val relayExhausted by shadowMesh.relayExhausted.collectAsState()
     val omniQueued by shadowMesh.omniQueued.collectAsState()
     val queuedRoute=ntnRoute||omniRoute
     val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || queuedRoute || nearbyStatus.route==NearbyRoute.SATELLITE_MULTICAST
@@ -586,7 +588,7 @@ fun SovereignMeshScreen(
                     TextButton(onClick={if(!torManager.openTorApp())Toast.makeText(context,"Optional Orbot app not installed",Toast.LENGTH_SHORT).show()}){Text("Open Tor")}
                     Text(torDetail,fontSize=10.sp,color=Color.Gray,modifier=Modifier.weight(1f))
                 }
-                if(omniRoute)Text("Private relay pending: $relayQueued • encrypted carry-forward in master room",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
+                if(omniRoute)Text("Private relay pending: $relayQueued • retry limit: $relayExhausted • master room",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
                 if(individualPeer!=null)Text("Peer ID: $individualPeer • compare on both devices",fontSize=10.sp,color=Color.Cyan,modifier=Modifier.padding(horizontal=8.dp))
                 CallPanel(directCalls,individualPeer,originalRoute&&!shadowLinkActive&&!isRecording)
                 if (licenseType == "TRIAL") {
@@ -626,11 +628,11 @@ fun SovereignMeshScreen(
                         ) { globalKnowledge.setActiveGroup(group.groupId) }
                     }
 
-                    items(knownPeers.filter { it != myId }) { peerId ->
+                    items((knownPeers+(if(omniRoute)relayContacts else emptyList())).distinct().filter { it != myId }) { peerId ->
                         SovereignChip(
-                            text = "PEER: ${peerId.take(6)}",
+                            text = if(omniRoute&&peerId in relayContacts) "CARD: ${peerId.take(6)}" else "PEER: ${peerId.take(6)}",
                             isSelected = activeGroupId == peerId,
-                            color = Color.Green
+                            color = if(omniRoute&&peerId in relayContacts) Color.Cyan else Color.Green
                         ) { globalKnowledge.setActiveGroup(peerId) }
                     }
                 }

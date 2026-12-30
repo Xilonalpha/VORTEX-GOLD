@@ -111,9 +111,12 @@ class ShadowMeshService @Inject constructor(
     private val relayLock=Any()
     private var relayStore:RelayLocalStore?=null
     private val relayShown=LinkedHashSet<String>()
-    private val relayCardsShown=LinkedHashSet<String>()
     private val _relayQueued=MutableStateFlow(0)
     val relayQueued=_relayQueued.asStateFlow()
+    private val _relayContacts=MutableStateFlow<List<String>>(emptyList())
+    val relayContacts=_relayContacts.asStateFlow()
+    private val _relayExhausted=MutableStateFlow(0)
+    val relayExhausted=_relayExhausted.asStateFlow()
     private fun relayRoom(secret:String):Boolean {
         return isGhostModeActive&&nearby.status.value.route==NearbyRoute.AUTO_LOCAL&&
             globalKnowledge.activeGroupId.value?.startsWith("GRP_")!=true&&
@@ -121,18 +124,17 @@ class ShadowMeshService @Inject constructor(
     }
     private fun relay(secret:String,now:Long):RelayLocalStore {
         check(relayRoom(secret))
-        return relayStore?.takeIf{it.matches(secret)} ?: RelayLocalStore(context,secret,now).also{relayStore=it;relayShown.clear();relayCardsShown.clear()}
+        return relayStore?.takeIf{it.matches(secret)} ?: RelayLocalStore(context,secret,now).also{relayStore=it}
     }
     private fun showRelay(store:RelayLocalStore,now:Long){
         val entries=store.ledger.entries(now)
         _relayQueued.value=entries.count{it.packet.kind==RelayPacket.DATA&&it.packet.from==myNodeId&&!it.delivered}
+        _relayContacts.value=entries.filter{it.packet.kind==RelayPacket.CARD&&it.packet.from!=myNodeId}.map{it.packet.from}.distinct().sorted()
+        _relayExhausted.value=entries.count{it.packet.kind==RelayPacket.DATA&&it.packet.from==myNodeId&&!it.delivered&&it.attempts>=com.chemscanner.omniscient.transport.RelayLedger.MAX_TX}
         val liveIds=entries.map{it.packet.id()}.toSet()
-        relayShown.retainAll(liveIds);relayCardsShown.retainAll(liveIds)
+        relayShown.retainAll(liveIds)
         for(e in entries){
             val p=e.packet
-            if(p.kind==RelayPacket.CARD&&p.from!=myNodeId&&relayCardsShown.add(p.id())){
-                blockchainNotary.registerNodeIdentity(p.from,Base64.encodeToString(p.publicKey(),Base64.NO_WRAP))
-            }
             if(p.kind==RelayPacket.DATA&&e.delivered&&e.text.isNotEmpty()&&relayShown.add(p.id())){
                 if(p.from==myNodeId)globalKnowledge.logEvent("MESH_SEND_SIGNED",e.text,2,p.to,myNodeId)
                 else if(p.to==myNodeId){globalKnowledge.logEvent("DECRYPTOR",e.text,5,myNodeId,p.from);sendIncomingNotification(p.from,e.text)}
@@ -184,7 +186,7 @@ class ShadowMeshService @Inject constructor(
                     if(packet!=null)nearbySendLock.withLock{
                         if(relayRoom(secret))reliableSend("P75_RELAY|"+Base64.encodeToString(packet.encoded(),Base64.NO_WRAP),secret,NearbyRoute.AUTO_LOCAL)
                     }
-                }else _relayQueued.value=0
+                }else {_relayQueued.value=0;_relayExhausted.value=0;_relayContacts.value=emptyList()}
                 delay(5000)
             }catch(e:CancellationException){throw e}
             catch(_:Exception){delay(10000)}
@@ -384,7 +386,7 @@ class ShadowMeshService @Inject constructor(
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OFFLINE", false))
         peerPublicKeys.clear()
         clearIndividual()
-        synchronized(relayLock){relayStore=null;relayShown.clear();relayCardsShown.clear();_relayQueued.value=0}
+        synchronized(relayLock){relayStore=null;_relayQueued.value=0;_relayExhausted.value=0;_relayContacts.value=emptyList()}
         authenticatedReplay.clear()
         globalKnowledge.logEvent("SECURITY", "OMEGA Disengaged - RAM Purged", 5)
     }
