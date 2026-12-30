@@ -210,7 +210,10 @@ fun SovereignMeshScreen(
     val originalRoute = nearbyStatus.route == NearbyRoute.ORIGINAL
     val ntnRoute = nearbyStatus.route==NearbyRoute.SATELLITE || nearbyStatus.route==NearbyRoute.INTERNET_TEST
     val ntnQueued by shadowMesh.ntnQueued.collectAsState()
-    val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || ntnRoute || nearbyStatus.route==NearbyRoute.SATELLITE_MULTICAST
+    val omniRoute=nearbyStatus.route==NearbyRoute.AUTO_LOCAL
+    val omniQueued by shadowMesh.omniQueued.collectAsState()
+    val queuedRoute=ntnRoute||omniRoute
+    val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || queuedRoute || nearbyStatus.route==NearbyRoute.SATELLITE_MULTICAST
     var consentRoute by remember { mutableStateOf<NearbyRoute?>(null) }
     var allowCharged by remember { mutableStateOf(false) }
     var pendingRoute by remember { mutableStateOf(NearbyRoute.ORIGINAL) }
@@ -250,14 +253,15 @@ fun SovereignMeshScreen(
     }
     val nearbyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val route=pendingRoute
-        if(shadowMesh.nearby.permissions(route).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED}) beginRoute(route)
+        if(route==NearbyRoute.AUTO_LOCAL||shadowMesh.nearby.permissions(route).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED}) beginRoute(route)
         else Toast.makeText(context, "Nearby permissions denied", Toast.LENGTH_SHORT).show()
     }
     fun selectRoute(route: NearbyRoute) {
         if (route == NearbyRoute.ORIGINAL) { shadowMesh.nearby.stop();shadowMesh.resumeLocalDiscovery(); return }
         if(route==NearbyRoute.SATELLITE||route==NearbyRoute.INTERNET_TEST){allowCharged=false;consentRoute=route;return}
-        if(route==NearbyRoute.SATELLITE_MULTICAST)shadowMesh.pauseLocalDiscovery() else shadowMesh.resumeLocalDiscovery()
+        if(route!=NearbyRoute.AUTO_LOCAL&&route!=NearbyRoute.SATELLITE_MULTICAST)shadowMesh.resumeLocalDiscovery()
         if (!meshStatus.isDarkRelayActive) shadowMesh.activateShadowMesh("NEARBY")
+        if(route==NearbyRoute.AUTO_LOCAL||route==NearbyRoute.SATELLITE_MULTICAST)shadowMesh.pauseLocalDiscovery()
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         pendingRoute = route
@@ -518,6 +522,7 @@ fun SovereignMeshScreen(
                 
                 var routeMenu by remember { mutableStateOf(false) }
                 fun routeName(route:NearbyRoute)=when(route){
+                    NearbyRoute.AUTO_LOCAL -> "OMNILINK • Automatic local"
                     NearbyRoute.ORIGINAL -> "Original mesh"
                     NearbyRoute.WIFI_DIRECT -> "Wi-Fi Direct"
                     NearbyRoute.BLE -> "Bluetooth BLE"
@@ -533,7 +538,7 @@ fun SovereignMeshScreen(
                             Text(routeName(nearbyStatus.route));Icon(Icons.Default.ArrowDropDown,"Choose transport")
                         }
                         DropdownMenu(expanded=routeMenu,onDismissRequest={routeMenu=false}){
-                            NearbyRoute.values().forEach{route->
+                            (listOf(NearbyRoute.AUTO_LOCAL)+NearbyRoute.values().filter{it!=NearbyRoute.AUTO_LOCAL}).forEach{route->
                                 DropdownMenuItem(text={Text(routeName(route)+(if(route==NearbyRoute.SATELLITE&&!shadowMesh.nearby.satelliteAvailable())" (waiting for network)" else ""))},
                                     onClick={routeMenu=false;selectRoute(route)})
                             }
@@ -556,8 +561,9 @@ fun SovereignMeshScreen(
                         }
                     }
                     if (nearbyStatus.route == NearbyRoute.OPTICAL) OpticalPanel(shadowMesh.nearby)
+                    if(omniRoute)Text("Queued: $omniQueued • max 512 UTF-8 bytes • 24h sealed queue",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
                     if(ntnRoute)Text("Queued: $ntnQueued • max 512 UTF-8 bytes • 24h sealed queue • public test relay",color=Color.Cyan,fontSize=11.sp,modifier=Modifier.padding(horizontal=12.dp))
-                    Text(if(ntnRoute)"Experimental test only • explicit authorized network • receipt required" else if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
+                    Text(if(omniRoute)"Automatic Wi-Fi Direct / BLE • local only • group receipt • no server • room key min 16 characters" else if(ntnRoute)"Experimental test only • explicit authorized network • receipt required" else if (physicalRoute) "Experimental text only • no broker fallback • receipt required" else "Nearby text / file / voice note • authenticated group receipt • no broker fallback",
                         color = Color.Gray, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 12.dp))
                 }
 
@@ -697,7 +703,7 @@ fun SovereignMeshScreen(
                             IconButton(
                                 onClick = {
                                     if (messageText.isNotBlank() && sovereignSecret.isNotBlank()) {
-                                        if (ntnRoute && individualPeer==null) {
+                                        if (queuedRoute && individualPeer==null) {
                                             val attempted=messageText
                                             sendingNearby=true
                                             shadowMesh.enqueueNtnText(attempted,sovereignSecret,activeGroupId){ok->
@@ -727,7 +733,7 @@ fun SovereignMeshScreen(
                                         }
                                     }
                                 },
-                                enabled = !sendingNearby && (if(ntnRoute) individualPeer==null && sovereignSecret.length>=16 && messageText.toByteArray(Charsets.UTF_8).size<=NtnPolicy.MAX_TEXT else sovereignSecret.length >= 4 && (originalRoute || nearbyStatus.ready))
+                                enabled = !sendingNearby && (if(queuedRoute) individualPeer==null && sovereignSecret.length>=16 && messageText.toByteArray(Charsets.UTF_8).size<=NtnPolicy.MAX_TEXT else sovereignSecret.length >= 4 && (originalRoute || nearbyStatus.ready))
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, null, tint = if (sovereignSecret.length >= 4) Color.Cyan else Color.Gray)
                             }

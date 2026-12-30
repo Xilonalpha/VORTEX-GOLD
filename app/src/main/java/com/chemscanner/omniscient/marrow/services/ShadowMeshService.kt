@@ -94,6 +94,9 @@ class ShadowMeshService @Inject constructor(
         return (group?:"GLOBAL") to globalKnowledge.activeSovereignSecret.value
     }
     private fun isNtn(route:NearbyRoute)=route==NearbyRoute.SATELLITE||route==NearbyRoute.INTERNET_TEST
+    private fun isQueued(route:NearbyRoute)=isNtn(route)||route==NearbyRoute.AUTO_LOCAL
+    private val _omniQueued=MutableStateFlow(0)
+    val omniQueued=_omniQueued.asStateFlow()
     val nearby = NearbyTransportHub(context,::ntnRoom) { batch ->
         if (!isGhostModeActive) null else try {
             val frames = NearbyFrames.decode(batch)
@@ -274,7 +277,7 @@ class ShadowMeshService @Inject constructor(
         if (isGhostModeActive) return
         isGhostModeActive = true
         globalKnowledge.updateShadowMesh(ShadowMeshStatus(0, "OMEGA-PQ-L5", true))
-        if(!isNtn(nearby.status.value.route))p2pEngine.get().startEngine()
+        if(!isQueued(nearby.status.value.route))p2pEngine.get().startEngine()
         startIdentityHeartbeat()
         globalKnowledge.logEvent("SHADOW_MESH", "OMEGA Protocol Engaged: $reason", 5)
         scope.launch { delay(1500); broadcastMyIdentity() }
@@ -334,7 +337,7 @@ class ShadowMeshService @Inject constructor(
 
     private suspend fun reliableSend(payload:String,secret:String,route:NearbyRoute):Boolean {
         if(!isGhostModeActive || route==NearbyRoute.ORIGINAL || nearby.status.value.route!=route || secret.length<4)return false
-        val compact=isNtn(route)
+        val compact=isQueued(route)
         val identity=getIdentityPacket(secret,compact) ?: return false
         val message=encrypt(payload,secret,compact)
         if(message=="ERROR_ENCRYPTING")return false
@@ -370,11 +373,12 @@ class ShadowMeshService @Inject constructor(
     /** Enqueue is not a delivery receipt. Retried requests regenerate time-limited OMEGA envelopes
      * with the same signed message UUID; receiver durably deduplicates before responding. */
     fun enqueueNtnText(text:String,secret:String,groupId:String?,done:(Boolean)->Unit){
+        val selectedRoute=nearby.status.value.route
         scope.launch{
             val ok=runCatching{
                 val target=groupId?:"GLOBAL"
-                isGhostModeActive&&isNtn(nearby.status.value.route)&&ntnRoom()==(target to secret)&&
-                    ntnStore.enqueue(target,secret,text,System.currentTimeMillis())
+                isGhostModeActive&&isQueued(selectedRoute)&&nearby.status.value.route==selectedRoute&&ntnRoom()==(target to secret)&&
+                    ntnStore.enqueue(target,secret,text,System.currentTimeMillis(),selectedRoute==NearbyRoute.AUTO_LOCAL)
             }.getOrDefault(false)
             withContext(Dispatchers.Main){done(ok)}
         }
@@ -383,20 +387,25 @@ class ShadowMeshService @Inject constructor(
         while(currentCoroutineContext().isActive){
             try{
                 val (target,secret)=ntnRoom()
-                val list=ntnStore.pending(target,secret,System.currentTimeMillis())
-                _ntnQueued.value=list.size
+                val now=System.currentTimeMillis()
+                val localList=ntnStore.pending(target,secret,now,true)
+                val ntnList=ntnStore.pending(target,secret,now)
+                _ntnQueued.value=ntnList.size
+                _omniQueued.value=localList.size
                 val route=nearby.status.value.route
-                if(isGhostModeActive&&isNtn(route)&&nearby.status.value.ready&&list.isNotEmpty()){
+                val local=route==NearbyRoute.AUTO_LOCAL
+                val list=if(local)localList else ntnList
+                if(isGhostModeActive&&isQueued(route)&&nearby.status.value.ready&&list.isNotEmpty()){
                     val e=list.first()
                     val sent=nearbySendLock.withLock{
                         if(ntnRoom()!=(target to secret))false else reliableSend("G_NTN|${e.target}|${e.id}|${e.text}",secret,route)
                     }
                     if(sent){
-                        ntnStore.complete(e.id,System.currentTimeMillis())
+                        ntnStore.complete(e.id,System.currentTimeMillis(),local)
                         globalKnowledge.logEvent("MESH_SEND_ACK",e.text,2,e.target,myNodeId)
-                        _ntnQueued.value=(list.size-1).coerceAtLeast(0)
+                        if(local)_omniQueued.value=(list.size-1).coerceAtLeast(0) else _ntnQueued.value=(list.size-1).coerceAtLeast(0)
                     }
-                    delay(60000)
+                    delay(if(local){if(sent)1000L else 15000L}else 60000L)
                 }else delay(3000)
             }catch(e:CancellationException){throw e}
             catch(_:Exception){delay(10000)}

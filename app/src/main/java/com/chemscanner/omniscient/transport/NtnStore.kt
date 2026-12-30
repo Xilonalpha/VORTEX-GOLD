@@ -17,24 +17,25 @@ class NtnStore(context:Context){
         val a=read(key)
         return (0 until a.length()).map{a.getJSONObject(it)}.filter{NtnPolicy.fresh(it.getLong("created"),now)}
     }
-    private fun queue(now:Long)=entries("ntn_outbox_v1",now)
+    private fun outbox(local:Boolean)=if(local)"omni_local_outbox_v1" else "ntn_outbox_v1"
+    private fun queue(now:Long,local:Boolean=false)=entries(outbox(local),now)
     private fun inbox(now:Long)=entries("ntn_inbox_v1",now)
     private fun entry(o:JSONObject)=Entry(o.getString("id"),o.getString("target"),o.getString("fingerprint"),o.getString("text"),o.getLong("created"))
-    @Synchronized fun enqueue(target:String,secret:String,text:String,now:Long):Boolean{
+    @Synchronized fun enqueue(target:String,secret:String,text:String,now:Long,local:Boolean=false):Boolean{
         if(text.isBlank()||text.toByteArray(Charsets.UTF_8).size>NtnPolicy.MAX_TEXT||secret.length<16)return false
-        val list=queue(now)
+        val list=queue(now,local)
         if(list.size>=32)return false
         val record=JSONObject().put("id",UUID.randomUUID().toString()).put("target",target)
             .put("fingerprint",NtnWire.topic(target,secret)).put("text",text).put("created",now)
-        write("ntn_outbox_v1",JSONArray(list+record));return true
+        write(outbox(local),JSONArray(list+record));return true
     }
-    @Synchronized fun pending(target:String,secret:String,now:Long):List<Entry>{
+    @Synchronized fun pending(target:String,secret:String,now:Long,local:Boolean=false):List<Entry>{
         if(secret.length<16)return emptyList()
         val fingerprint=NtnWire.topic(target,secret)
-        return queue(now).map(::entry).filter{it.target==target&&it.fingerprint==fingerprint}
+        return queue(now,local).map(::entry).filter{it.target==target&&it.fingerprint==fingerprint}
     }
-    @Synchronized fun complete(id:String,now:Long){
-        write("ntn_outbox_v1",JSONArray(queue(now).filter{it.getString("id")!=id}))
+    @Synchronized fun complete(id:String,now:Long,local:Boolean=false){
+        write(outbox(local),JSONArray(queue(now,local).filter{it.getString("id")!=id}))
     }
     /** 0=conflict/full, 1=new durable admission, 2=already durably admitted. */
     @Synchronized fun accept(id:String,sender:String,target:String,secret:String,text:String,now:Long):Int{

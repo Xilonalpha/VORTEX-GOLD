@@ -13,8 +13,8 @@ android {
         applicationId = "com.sovergeinchat.vortexoriginal"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "R07.2-VORTEX-GOLD-ORIGINAL"
+        versionCode = 10
+        versionName = "R07.3-VORTEX-GOLD-ORIGINAL"
         val issuer = providers.gradleProperty("vortexLicensePublicKey").orElse("").get()
         require(issuer.matches(Regex("[A-Za-z0-9+/=]*"))) { "Invalid issuer public key encoding" }
         buildConfigField("String", "LICENSE_ISSUER_PUBLIC_KEY", "\"$issuer\"")

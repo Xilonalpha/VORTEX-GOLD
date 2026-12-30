@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE, INTERNET_TEST, SATELLITE_MULTICAST }
+enum class NearbyRoute { ORIGINAL, WIFI_DIRECT, BLE, ACOUSTIC, OPTICAL, SATELLITE, INTERNET_TEST, SATELLITE_MULTICAST, AUTO_LOCAL }
 data class NearbyPeer(val id: String, val label: String)
 data class NearbyStatus(
     val route: NearbyRoute = NearbyRoute.ORIGINAL,
@@ -48,6 +48,7 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
     fun satelliteDiagnostic()=NtnNetwork.diagnostic(context)
     fun permissions(route: NearbyRoute): Array<String> = when(route) {
         NearbyRoute.ORIGINAL, NearbyRoute.SATELLITE, NearbyRoute.INTERNET_TEST, NearbyRoute.SATELLITE_MULTICAST -> emptyArray()
+        NearbyRoute.AUTO_LOCAL -> (permissions(NearbyRoute.WIFI_DIRECT)+permissions(NearbyRoute.BLE)).distinct().toTypedArray()
         NearbyRoute.ACOUSTIC -> arrayOf(Manifest.permission.RECORD_AUDIO)
         NearbyRoute.OPTICAL -> arrayOf(Manifest.permission.CAMERA)
         NearbyRoute.WIFI_DIRECT -> if(Build.VERSION.SDK_INT >= 33)
@@ -63,7 +64,7 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
             _status.value=NearbyStatus(route,"Legacy multicast requires unmetered non-roaming satellite IP");return
         }
         _status.value = NearbyStatus(route, "Starting")
-        if(permissions(route).any { ContextCompat.checkSelfPermission(context,it) != PackageManager.PERMISSION_GRANTED }) {
+        if(route!=NearbyRoute.AUTO_LOCAL && permissions(route).any { ContextCompat.checkSelfPermission(context,it) != PackageManager.PERMISSION_GRANTED }) {
             _status.value = NearbyStatus(route,"Permission missing"); return
         }
         val stamp = generation
@@ -75,6 +76,10 @@ class NearbyTransportHub(private val context: Context, private val room:()->Pair
         if(stamp!=generation)return@launch
         try {
             adapter = when(route) {
+                NearbyRoute.AUTO_LOCAL -> OmniLocalTransport(context,
+                    permissions(NearbyRoute.WIFI_DIRECT).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED},
+                    permissions(NearbyRoute.BLE).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED},
+                    room,report){batch -> if(stamp==generation) incoming(batch) else null}
                 NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.BLE -> BleMeshTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
                 NearbyRoute.ACOUSTIC -> AcousticTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
