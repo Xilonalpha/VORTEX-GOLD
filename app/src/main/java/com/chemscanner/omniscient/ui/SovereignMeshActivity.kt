@@ -1,6 +1,10 @@
 package com.chemscanner.omniscient.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.provider.Settings
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -25,6 +29,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -129,7 +139,8 @@ fun SovereignTerminalInput(
     icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
     textColor: Color = Color(0xFFFFFFFF),
     singleLine: Boolean = true,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    secret: Boolean = false
 ) {
     Box(
         modifier = modifier
@@ -160,6 +171,8 @@ fun SovereignTerminalInput(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = singleLine,
                     maxLines = if (singleLine) 1 else 6,
+                    visualTransformation = if(secret) PasswordVisualTransformation() else VisualTransformation.None,
+                    keyboardOptions = if(secret) KeyboardOptions(keyboardType=KeyboardType.Password) else KeyboardOptions.Default,
                     enabled = enabled
                 )
             }
@@ -167,6 +180,7 @@ fun SovereignTerminalInput(
     }
 }
 
+@SuppressLint("MissingPermission") // Nearby permissions checked before radio operations.
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun SovereignMeshScreen(
@@ -196,20 +210,59 @@ fun SovereignMeshScreen(
     val physicalRoute = nearbyStatus.route == NearbyRoute.OPTICAL || nearbyStatus.route == NearbyRoute.ACOUSTIC || nearbyStatus.route == NearbyRoute.SATELLITE
     var pendingRoute by remember { mutableStateOf(NearbyRoute.ORIGINAL) }
     var sendingNearby by remember { mutableStateOf(false) }
-    val nearbyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-        if (grants.isNotEmpty() && grants.values.all { it }) shadowMesh.nearby.start(pendingRoute)
+    val bluetoothEnable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if(result.resultCode==Activity.RESULT_OK)shadowMesh.nearby.start(NearbyRoute.BLE)
+        else Toast.makeText(context,"Bluetooth remains off",Toast.LENGTH_SHORT).show()
+    }
+    val wifiSettings=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
+        if(pendingRoute==NearbyRoute.WIFI_DIRECT)shadowMesh.nearby.start(NearbyRoute.WIFI_DIRECT)
+    }
+    fun beginRoute(route:NearbyRoute){
+        if(route==NearbyRoute.BLE){
+            val bt=context.getSystemService(BluetoothManager::class.java)?.adapter
+            if(bt!=null&&!bt.isEnabled){
+                runCatching{bluetoothEnable.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))}
+                    .onFailure{Toast.makeText(context,"Enable Bluetooth in Settings, then retry",Toast.LENGTH_LONG).show()}
+                return
+            }
+        }
+        if(route==NearbyRoute.WIFI_DIRECT){
+            val wifi=context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+            if(wifi?.isWifiEnabled==false){
+                runCatching{wifiSettings.launch(Intent(Settings.ACTION_WIFI_SETTINGS))}
+                return
+            }
+            val location=context.getSystemService(android.location.LocationManager::class.java)
+            val enabled=if(Build.VERSION.SDK_INT>=28)location?.isLocationEnabled==true else
+                runCatching{Settings.Secure.getInt(context.contentResolver,Settings.Secure.LOCATION_MODE)!=Settings.Secure.LOCATION_MODE_OFF}.getOrDefault(false)
+            if(!enabled){
+                Toast.makeText(context,"Android Wi-Fi Direct discovery requires Location enabled",Toast.LENGTH_LONG).show()
+                runCatching{wifiSettings.launch(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))}
+                return
+            }
+        }
+        shadowMesh.nearby.start(route)
+    }
+    val nearbyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val route=pendingRoute
+        if(shadowMesh.nearby.permissions(route).all{ContextCompat.checkSelfPermission(context,it)==PackageManager.PERMISSION_GRANTED}) beginRoute(route)
         else Toast.makeText(context, "Nearby permissions denied", Toast.LENGTH_SHORT).show()
     }
     fun selectRoute(route: NearbyRoute) {
         if (route == NearbyRoute.ORIGINAL) { shadowMesh.nearby.stop(); return }
+        if(route==NearbyRoute.SATELLITE&&!shadowMesh.nearby.satelliteAvailable()){
+            Toast.makeText(context,"No compatible Android satellite IP network; current route retained",Toast.LENGTH_LONG).show()
+            return
+        }
         if (!meshStatus.isDarkRelayActive) shadowMesh.activateShadowMesh("NEARBY")
         lifiService.toggleOpticalLink(false)
         voiceEngine.stopShadowVoiceLink()
         pendingRoute = route
         val required = shadowMesh.nearby.permissions(route)
-        if (required.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) shadowMesh.nearby.start(route)
+        if (required.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) beginRoute(route)
         else nearbyPermission.launch(required)
     }
+
 
     
     val sovereignGroups by globalKnowledge.sovereignGroups.collectAsState()
@@ -327,7 +380,7 @@ fun SovereignMeshScreen(
                 Column {
                     SovereignTerminalInput(newGroupName, { newGroupName = it }, "GROUP NAME", Color.Cyan)
                     Spacer(Modifier.height(8.dp))
-                    SovereignTerminalInput(newGroupSecret, { newGroupSecret = it }, "GROUP SECRET (PQ-CORE)", Color.Yellow)
+                    SovereignTerminalInput(newGroupSecret, { newGroupSecret = it }, "GROUP SECRET (PQ-CORE)", Color.Yellow, secret=true)
                 }
             },
             confirmButton = {
@@ -353,9 +406,9 @@ fun SovereignMeshScreen(
             title = { Text("JOIN SOVEREIGN GROUP", color = Color.Cyan, fontSize = 14.sp, fontWeight = FontWeight.Black) },
             text = {
                 Column {
-                    SovereignTerminalInput(inviteCodeInput, { inviteCodeInput = it }, "PASTE INVITE CODE", Color.Cyan)
+                    SovereignTerminalInput(inviteCodeInput, { inviteCodeInput = it }, "PASTE INVITE CODE", Color.Cyan, secret=true)
                     Spacer(Modifier.height(8.dp))
-                    SovereignTerminalInput(joinSecretInput, { joinSecretInput = it }, "ENTER GROUP SECRET", Color.Yellow)
+                    SovereignTerminalInput(joinSecretInput, { joinSecretInput = it }, "ENTER GROUP SECRET", Color.Yellow, secret=true)
                 }
             },
             confirmButton = {
@@ -392,7 +445,9 @@ fun SovereignMeshScreen(
                     navigationIcon = {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White) }
                     },
-                    actions = {
+                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
+                )
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.SpaceEvenly) {
                         IconButton(onClick = { 
                             if (meshStatus.isDarkRelayActive) shadowMesh.deactivateShadowMesh() 
                             else shadowMesh.activateShadowMesh("USER_MANUAL")
@@ -435,29 +490,30 @@ fun SovereignMeshScreen(
                         IconButton(onClick = { directCalls.hangup(); shadowMesh.deactivateShadowMesh(); globalKnowledge.purgeAllSovereignData() }) {
                             Icon(Icons.Default.DeleteForever, null, tint = Color.Red)
                         }
-                    },
-                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Black)
-                )
+                }
                 
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(NearbyRoute.values().toList()) { route ->
-                        FilterChip(
-                            selected = nearbyStatus.route == route,
-                            onClick = { selectRoute(route) },
-                            label = { Text(when(route) {
-                                NearbyRoute.ORIGINAL -> "Original mesh"
-                                NearbyRoute.WIFI_DIRECT -> "Wi-Fi Direct"
-                                NearbyRoute.BLE -> "BLE"
-                                NearbyRoute.ACOUSTIC -> "Acoustic"
-                                NearbyRoute.OPTICAL -> "QR optical"
-                                NearbyRoute.SATELLITE -> "Satellite IP"
-                            }) },
-                            enabled = !sendingNearby && !isRecording && callState.phase=="idle"
-                        )
+                var routeMenu by remember { mutableStateOf(false) }
+                fun routeName(route:NearbyRoute)=when(route){
+                    NearbyRoute.ORIGINAL -> "Original mesh"
+                    NearbyRoute.WIFI_DIRECT -> "Wi-Fi Direct"
+                    NearbyRoute.BLE -> "Bluetooth BLE"
+                    NearbyRoute.ACOUSTIC -> "Acoustic"
+                    NearbyRoute.OPTICAL -> "QR optical"
+                    NearbyRoute.SATELLITE -> "Satellite IP"
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
+                    Box(Modifier.weight(1f)){
+                        OutlinedButton(onClick={routeMenu=true},enabled=!sendingNearby&&!isRecording&&callState.phase=="idle",modifier=Modifier.fillMaxWidth()){
+                            Text(routeName(nearbyStatus.route));Icon(Icons.Default.ArrowDropDown,"Choose transport")
+                        }
+                        DropdownMenu(expanded=routeMenu,onDismissRequest={routeMenu=false}){
+                            NearbyRoute.values().forEach{route->
+                                DropdownMenuItem(text={Text(routeName(route)+(if(route==NearbyRoute.SATELLITE&&!shadowMesh.nearby.satelliteAvailable())" (unavailable)" else ""))},
+                                    onClick={routeMenu=false;selectRoute(route)})
+                            }
+                        }
                     }
+                    if(!originalRoute)TextButton(onClick={selectRoute(nearbyStatus.route)},enabled=!sendingNearby&&!isRecording&&callState.phase=="idle"){Text("Retry")}
                 }
                 if (originalRoute && isLiFiActive) {
                     OutlinedButton(onClick={lifiService.transmitData("VG")}) { Text("Send short torch probe") }
@@ -480,6 +536,7 @@ fun SovereignMeshScreen(
 
                 Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
                     TextButton(onClick={torManager.startTor()}){Text("Check Tor")}
+                    TextButton(onClick={if(!torManager.openTorApp())Toast.makeText(context,"Optional Orbot app not installed",Toast.LENGTH_SHORT).show()}){Text("Open Tor")}
                     Text(torDetail,fontSize=10.sp,color=Color.Gray,modifier=Modifier.weight(1f))
                 }
                 if(individualPeer!=null)Text("Peer ID: $individualPeer • compare on both devices",fontSize=10.sp,color=Color.Cyan,modifier=Modifier.padding(horizontal=8.dp))
@@ -551,7 +608,8 @@ fun SovereignMeshScreen(
                         accentColor = if(isInGroup) Color.Gray else Color.Yellow,
                         textColor = if(isInGroup) Color.Gray else Color(0xFFFFFF00),
                         icon = if(isInGroup) Icons.Default.Https else Icons.Default.Lock,
-                        enabled = !isInGroup
+                        enabled = !isInGroup,
+                        secret = true
                     )
                     
                     Spacer(Modifier.height(12.dp))
@@ -780,7 +838,10 @@ fun MeshMessageBubble(event: SystemEvent, shadowMesh: ShadowMeshService) {
                         Text(text = timeStr, color = Color.Gray.copy(alpha = 0.7f), fontSize = 9.sp)
                         if (!isIncoming && !isSystem) {
                             Spacer(Modifier.width(4.dp))
-                            Icon(Icons.Default.Check, null, tint = Color.Green.copy(alpha = 0.7f), modifier = Modifier.size(12.dp))
+                            if(event.module=="MESH_SEND_ACK"){
+                                Icon(Icons.Default.Check, "Authenticated group receipt", tint = Color.Green, modifier = Modifier.size(12.dp))
+                                Text(" ACK",color=Color.Green,fontSize=9.sp)
+                            }else Text("Submitted • unconfirmed",color=Color.Gray,fontSize=9.sp)
                         }
                     }
                 }

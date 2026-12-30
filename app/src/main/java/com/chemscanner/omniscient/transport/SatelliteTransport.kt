@@ -20,6 +20,15 @@ class SatelliteTransport(private val context:Context,private val report:(NearbyS
     @Volatile private var waiting:CompletableDeferred<ByteArray?>?=null
     @Volatile private var closed=false
     private fun status(detail:String,ready:Boolean)=report(NearbyStatus(detail=detail,ready=ready))
+    companion object{
+        fun available(context:Context):Boolean{
+            if(Build.VERSION.SDK_INT<35)return false
+            return runCatching{
+                val cm=context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.allNetworks.any{ n -> cm.getNetworkCapabilities(n)?.let{it.hasTransport(NetworkCapabilities.TRANSPORT_SATELLITE)&&it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}==true }
+            }.getOrDefault(false)
+        }
+    }
     override fun start(){
         if(Build.VERSION.SDK_INT<35){status("Satellite IP network requires Android 15+",false);return}
         scope.launch{

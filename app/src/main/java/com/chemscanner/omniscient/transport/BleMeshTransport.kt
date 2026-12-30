@@ -43,14 +43,18 @@ class BleMeshTransport(
     @Volatile private var chosen:String?=null
     private var advertising=false
     private var scanStarted=false
+    @Volatile private var serviceAdded=CompletableDeferred<Int>()
+    @Volatile private var advertiseResult=CompletableDeferred<Int>()
+    private var receiveDetail="receiver starting"
+    private var scanDetail="scanner starting"
     private fun state(detail:String) {
         if(!closed) report(NearbyStatus(NearbyRoute.BLE,detail,
             devices.keys.sorted().map {NearbyPeer(it,"VORTEX BLE "+it.takeLast(8))},chosen,
-            advertising && chosen?.let {devices.containsKey(it)}==true))
+            scanStarted && chosen?.let {devices.containsKey(it)}==true))
     }
     private val advertiseCallback=object:AdvertiseCallback(){
-        override fun onStartSuccess(settings:AdvertiseSettings){scope.launch {advertising=true;state("BLE advertising and discovery")}}
-        override fun onStartFailure(code:Int){scope.launch {advertising=false;state("BLE advertising failed: $code")}}
+        override fun onStartSuccess(settings:AdvertiseSettings){scope.launch {advertising=true;advertiseResult.complete(-1);receiveDetail="receiver advertising";state("$scanDetail • $receiveDetail")}}
+        override fun onStartFailure(code:Int){scope.launch {advertising=false;advertiseResult.complete(code);receiveDetail="advertise failed ($code)";state("$scanDetail • $receiveDetail")}}
     }
     private val scanCallback=object:ScanCallback(){
         override fun onScanResult(type:Int,result:ScanResult){
@@ -58,26 +62,14 @@ class BleMeshTransport(
             scope.launch {
                 val id=result.device.address
                 if(devices.size<32 || devices.containsKey(id)){devices[id]=result.device;seen[id]=SystemClock.elapsedRealtime()}
-                state(if(advertising) "BLE peer discovery (not authenticated)" else "BLE advertisement pending")
+                state("Select nearby VORTEX • $receiveDetail")
             }
         }
-        override fun onScanFailed(errorCode:Int){scope.launch{state("BLE scan failed: $errorCode")}}
+        override fun onScanFailed(errorCode:Int){scope.launch{scanStarted=false;scanDetail="scan failed ($errorCode)";state("$scanDetail • $receiveDetail")}}
     }
     private val serverCallback=object:BluetoothGattServerCallback(){
         override fun onServiceAdded(status:Int,service:BluetoothGattService){
-            scope.launch {
-                if(closed)return@launch
-                if(status!=BluetoothGatt.GATT_SUCCESS){state("BLE service setup failed: $status");return@launch}
-                try {
-                    advertiser?.startAdvertising(AdvertiseSettings.Builder()
-                        .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED).setConnectable(true).build(),
-                        AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(),
-                        advertiseCallback)
-                    scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()),
-                        ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build(),scanCallback)
-                    scanStarted=true
-                } catch(e:Exception){state("BLE start failed: ${e.javaClass.simpleName}")}
-            }
+            if(service.uuid==SERVICE_UUID)serviceAdded.complete(status)
         }
         override fun onConnectionStateChange(device:BluetoothDevice,status:Int,newState:Int) {
             synchronized(partial){partial.remove(device.address)}
@@ -123,23 +115,66 @@ class BleMeshTransport(
         }
     }
     override fun start(){
-        val bt=requireNotNull(adapter)
-        require(bt.isEnabled && context.packageManager.hasSystemFeature("android.hardware.bluetooth_le"))
-        advertiser=requireNotNull(bt.bluetoothLeAdvertiser)
-        scanner=requireNotNull(bt.bluetoothLeScanner)
-        server=requireNotNull(manager?.openGattServer(context,serverCallback))
-        val service=BluetoothGattService(SERVICE_UUID,BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        service.addCharacteristic(BluetoothGattCharacteristic(CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_WRITE,BluetoothGattCharacteristic.PERMISSION_WRITE))
-        service.addCharacteristic(BluetoothGattCharacteristic(RECEIPT_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ,BluetoothGattCharacteristic.PERMISSION_READ))
-        require(server?.addService(service)==true)
-        state("Starting GATT service")
+        val bt=adapter
+        if(bt==null||!context.packageManager.hasSystemFeature("android.hardware.bluetooth_le")){
+            state("BLE unavailable: hardware unsupported");return
+        }
         scope.launch {
-            while(isActive){delay(10000);val now=SystemClock.elapsedRealtime()
+            if(!bt.isEnabled){state("Bluetooth is off — enable Bluetooth, then retry BLE");return@launch}
+            // Scan independently of peripheral advertising; some phones support central role only.
+            try{
+                scanner=bt.bluetoothLeScanner
+                if(scanner==null)scanDetail="BLE scanner unavailable"
+                else{
+                    scanner?.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()),
+                        ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build(),scanCallback)
+                    scanStarted=true;scanDetail="discovering peers"
+                }
+            }catch(e:Exception){scanDetail="scan: ${e.message ?: e.javaClass.simpleName}"}
+            state("$scanDetail • $receiveDetail")
+            try{
+                advertiser=bt.bluetoothLeAdvertiser
+                if(advertiser==null){receiveDetail="receive unsupported (no advertiser)"}
+                else{
+                    var registered=false
+                    repeat(3){attempt->
+                        if(registered||closed)return@repeat
+                        runCatching{server?.close()};server=null
+                        serviceAdded=CompletableDeferred()
+                        server=manager?.openGattServer(context,serverCallback)
+                        val service=BluetoothGattService(SERVICE_UUID,BluetoothGattService.SERVICE_TYPE_PRIMARY)
+                        service.addCharacteristic(BluetoothGattCharacteristic(CHARACTERISTIC_UUID,
+                            BluetoothGattCharacteristic.PROPERTY_WRITE,BluetoothGattCharacteristic.PERMISSION_WRITE))
+                        service.addCharacteristic(BluetoothGattCharacteristic(RECEIPT_UUID,
+                            BluetoothGattCharacteristic.PROPERTY_READ,BluetoothGattCharacteristic.PERMISSION_READ))
+                        registered=server?.addService(service)==true &&
+                            withTimeoutOrNull(6000){serviceAdded.await()}==BluetoothGatt.GATT_SUCCESS
+                        if(!registered){receiveDetail="GATT setup retry ${attempt+1}/3";state("$scanDetail • $receiveDetail");delay(1000L*(attempt+1))}
+                    }
+                    if(registered){
+                        repeat(3){attempt->
+                            if(advertising||closed)return@repeat
+                            advertiseResult=CompletableDeferred()
+                            advertiser?.startAdvertising(AdvertiseSettings.Builder()
+                                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED).setConnectable(true).build(),
+                                AdvertiseData.Builder().setIncludeDeviceName(false).addServiceUuid(ParcelUuid(SERVICE_UUID)).build(),advertiseCallback)
+                            if(withTimeoutOrNull(6000){advertiseResult.await()}!=-1){
+                                runCatching{advertiser?.stopAdvertising(advertiseCallback)}
+                                delay(1200L*(attempt+1))
+                            }
+                        }
+                        if(!advertising)receiveDetail="BLE receive unavailable (advertising failed)"
+                    }else receiveDetail="BLE receive unavailable (GATT setup failed)"
+                }
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){receiveDetail="BLE receive: ${e.message ?: e.javaClass.simpleName}"}
+            state("$scanDetail • $receiveDetail")
+            while(isActive&&!closed){
+                delay(10000);val now=SystemClock.elapsedRealtime()
+                if(!bt.isEnabled){scanStarted=false;advertising=false;chosen=null;devices.clear();state("Bluetooth turned off — retry BLE");break}
                 seen.entries.filter{now-it.value>45000}.forEach{seen.remove(it.key);devices.remove(it.key)}
                 if(chosen!=null && chosen !in devices.keys)chosen=null
-                state(if(advertising)"BLE peer discovery (not authenticated)" else "BLE unavailable")
+                state("$scanDetail • $receiveDetail")
             }
         }
     }
@@ -207,7 +242,7 @@ class BleMeshTransport(
             }
         } catch(e:TimeoutCancellationException){null}
         catch(e:CancellationException){throw e}
-        catch(_:Exception){null}
+        catch(e:Exception){withContext(Dispatchers.Main.immediate){state("BLE send failed: ${e.message ?: e.javaClass.simpleName}")};null}
         finally {runCatching{link?.disconnect()};runCatching{link?.close()};if(activeGatt===link)activeGatt=null}
     }
     override fun close(){

@@ -21,12 +21,17 @@ class TorManager @Inject constructor(@ApplicationContext private val context:Con
     private val _detail=MutableStateFlow("Tor route not configured")
     val detail=_detail.asStateFlow()
     private var probe:Job?=null
+    fun openTorApp():Boolean=runCatching{
+        val intent=context.packageManager.getLaunchIntentForPackage("org.torproject.android") ?:return@runCatching false
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent);true
+    }.getOrDefault(false)
     fun startTor(){
         probe?.cancel();_isTorReady.value=false
         probe=scope.launch{
             _detail.value="Checking local SOCKS5 proxy"
             val port=listOf(9050,9150).firstOrNull{Socks5Probe.probe(it,1000)}
-            _detail.value=if(port==null)"No local SOCKS5 proxy; optional Tor unavailable" else
+            _detail.value=if(port==null)"Tor offline: open optional Orbot, connect, then Check Tor (no manual proxy address)" else
                 "Local SOCKS5 responds on $port; Tor circuit/recipient not verified"
             globalKnowledge.logEvent("TOR_CORE",_detail.value,2)
             // Do not mark the Tor route active without an actual verified onion destination.

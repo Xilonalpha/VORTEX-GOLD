@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -25,6 +26,7 @@ interface NearbyAdapter {
     fun select(id: String)
     suspend fun send(batch: ByteArray): ByteArray?
     fun close()
+    suspend fun awaitClosed() {}
 }
 
 /** Explicit selection; no manual addresses, no broker fallback on nearby routes. */
@@ -39,6 +41,10 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
     @Volatile private var adapter: NearbyAdapter? = null
     @Volatile private var generation = 0L
     private val sendLock = Mutex()
+    private val lifecycleScope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
+    private var launchJob:Job?=null
+    private var previousClose:Job?=null
+    fun satelliteAvailable():Boolean=SatelliteTransport.available(context)
     fun permissions(route: NearbyRoute): Array<String> = when(route) {
         NearbyRoute.ORIGINAL, NearbyRoute.SATELLITE -> emptyArray()
         NearbyRoute.ACOUSTIC -> arrayOf(Manifest.permission.RECORD_AUDIO)
@@ -60,6 +66,9 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
         val report: (NearbyStatus) -> Unit = { next -> synchronized(this) {
             if(stamp == generation) _status.value = next.copy(route=route,busy=_status.value.busy)
         } }
+        launchJob=lifecycleScope.launch {
+        previousClose?.join()
+        if(stamp!=generation)return@launch
         try {
             adapter = when(route) {
                 NearbyRoute.WIFI_DIRECT -> WifiDirectTransport(context, report) { batch -> if(stamp == generation) incoming(batch) else null }
@@ -67,13 +76,14 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
                 NearbyRoute.ACOUSTIC -> AcousticTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
                 NearbyRoute.OPTICAL -> OpticalTransport(_optical,report){batch -> if(stamp==generation) incoming(batch) else null}
                 NearbyRoute.SATELLITE -> SatelliteTransport(context,report){batch -> if(stamp==generation) incoming(batch) else null}
-                else -> return
+                else -> return@launch
             }
             adapter?.start()
         } catch(e: Exception) {
             generation++
             runCatching { adapter?.close() }; adapter = null
-            _status.value = NearbyStatus(route,"Unavailable: ${e.javaClass.simpleName}")
+            _status.value = NearbyStatus(route,"Unavailable: ${e.message ?: e.javaClass.simpleName}")
+        }
         }
     }
     fun select(id: String) { adapter?.select(id) }
@@ -86,8 +96,13 @@ class NearbyTransportHub(private val context: Context, private val incoming: sus
     }
     @Synchronized fun stop() {
         generation++
+        launchJob?.cancel();launchJob=null
         val old = adapter; adapter = null
         _status.value = NearbyStatus()
-        runCatching { old?.close() }
+        if(old!=null){
+            runCatching{old.close()}
+            val prior=previousClose
+            previousClose=lifecycleScope.launch {prior?.join();old.awaitClosed();delay(500)}
+        }
     }
 }

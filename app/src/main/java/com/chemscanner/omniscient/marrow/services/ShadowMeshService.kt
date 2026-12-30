@@ -355,7 +355,7 @@ class ShadowMeshService @Inject constructor(
                 try {
                     if(groupId!=null&&!groupId.startsWith("GRP_"))return@withLock false
                     if(!reliableSend("G_MSG|${groupId ?: "GLOBAL"}|$text",secret,route))return@withLock false
-                    globalKnowledge.logEvent("MESH_SEND", text, 2, groupId ?: "GLOBAL", myNodeId)
+                    globalKnowledge.logEvent("MESH_SEND_ACK", text, 2, groupId ?: "GLOBAL", myNodeId)
                     true
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { false }

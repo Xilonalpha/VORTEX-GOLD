@@ -1,4 +1,4 @@
-name: VORTEX Original R07
+name: VORTEX Original R07.1
 on:
   push:
     branches: [original-rebuild]
